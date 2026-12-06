@@ -1,0 +1,177 @@
+"""PostgreSQL persistence adapter for the moon-sighting monitor."""
+from __future__ import annotations
+
+import threading
+
+from storage import Database
+
+
+class PostgreSQLConfigurationError(RuntimeError):
+    pass
+
+
+class _PostgresConnection:
+    """Keep Database's SQLite-style transaction usage while using psycopg."""
+
+    def __init__(self, connection):
+        self.raw = connection
+
+    def execute(self, query, params=None):
+        return self.raw.execute(query.replace("?", "%s"), params)
+
+    def executescript(self, script):
+        # psycopg accepts a sequence of semicolon-separated SQL statements.
+        return self.raw.execute(script)
+
+    def commit(self):
+        self.raw.commit()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is None:
+            self.raw.commit()
+        else:
+            self.raw.rollback()
+        return False
+
+    def close(self):
+        self.raw.close()
+
+
+class PostgresDatabase(Database):
+    def __init__(self, database_url):
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise PostgreSQLConfigurationError(
+                "PostgreSQL support requires psycopg; run pip install -r requirements.txt") from exc
+
+        if not database_url:
+            raise PostgreSQLConfigurationError("DATABASE_URL is required for DATABASE_PROVIDER=postgres")
+        try:
+            raw_connection = psycopg.connect(database_url, row_factory=dict_row)
+        except psycopg.Error as exc:
+            raise PostgreSQLConfigurationError(f"Unable to connect to PostgreSQL: {exc}") from exc
+
+        self._psycopg = psycopg
+        self.conn = _PostgresConnection(raw_connection)
+        self.lock = threading.RLock()
+        self.init()
+
+    def init(self):
+        """Create the current application schema on a fresh PostgreSQL database."""
+        with self.lock, self.conn:
+            self.conn.executescript("""
+                CREATE TABLE IF NOT EXISTS schema_migrations(
+                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS state(
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS users(
+                    chat_id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL DEFAULT 0,
+                    announcements INTEGER NOT NULL DEFAULT 0,
+                    reminders INTEGER NOT NULL DEFAULT 0,
+                    reminder_days TEXT NOT NULL DEFAULT '13,14',
+                    daily_hijri INTEGER NOT NULL DEFAULT 0,
+                    fasting_reminders INTEGER NOT NULL DEFAULT 0,
+                    worship_reminders INTEGER NOT NULL DEFAULT 0,
+                    sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,
+                    prayer_reminders INTEGER NOT NULL DEFAULT 0,
+                    duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
+                    timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
+                    language TEXT NOT NULL DEFAULT 'en',
+                    registered_at TEXT NOT NULL DEFAULT '',
+                    username TEXT, first_name TEXT, last_name TEXT, display_name TEXT,
+                    language_code TEXT, is_bot INTEGER NOT NULL DEFAULT 0,
+                    private_chat_id BIGINT, first_interaction_at TEXT,
+                    last_interaction_at TEXT, last_interaction_type TEXT,
+                    last_command TEXT, last_known_chat_type TEXT,
+                    account_status TEXT NOT NULL DEFAULT 'active',
+                    moon_sighting_subscription INTEGER NOT NULL DEFAULT 0,
+                    privacy_notice_accepted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS posts(
+                    post_id TEXT PRIMARY KEY, url TEXT, text TEXT NOT NULL DEFAULT '',
+                    published_at TEXT, score INTEGER NOT NULL DEFAULT 0,
+                    matched TEXT NOT NULL DEFAULT '', seen_at TEXT NOT NULL DEFAULT '',
+                    title TEXT, description TEXT, raw_response TEXT, source_account TEXT);
+                CREATE TABLE IF NOT EXISTS declarations(
+                    id BIGSERIAL PRIMARY KEY, post_id TEXT UNIQUE NOT NULL DEFAULT '',
+                    month TEXT NOT NULL DEFAULT '', first_day TEXT,
+                    verification TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS deliveries(
+                    kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
+                    chat_id BIGINT NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(kind, event_key, chat_id));
+                CREATE TABLE IF NOT EXISTS processed_updates(
+                    update_id BIGINT PRIMARY KEY, received_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS activity(
+                    id BIGSERIAL PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS calendar_audit(
+                    id BIGSERIAL PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
+                    administrator_id BIGINT, previous_pair TEXT,
+                    new_pair TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+                    source TEXT, declaration_link TEXT);
+                CREATE TABLE IF NOT EXISTS calendar_initializations(
+                    initialization_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'NOT_STARTED', started_at TEXT,
+                    last_attempt_at TEXT, attempt_number INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 10, next_retry_at TEXT,
+                    last_rss_fetch_status TEXT, last_http_status INTEGER,
+                    last_candidate_post_id TEXT, last_candidate_score INTEGER,
+                    llm_verification_status TEXT, verification_confidence REAL,
+                    verification_response TEXT, failure_reason TEXT,
+                    final_calendar_anchor TEXT, administrator_review_status TEXT,
+                    completion_at TEXT, updated_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS workflow_events(
+                    id BIGSERIAL PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
+                    initialization_id TEXT, level TEXT NOT NULL DEFAULT '',
+                    component TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL DEFAULT '',
+                    telegram_update_id BIGINT, candidate_post_id TEXT,
+                    attempt_number INTEGER, result TEXT, error_code TEXT,
+                    duration_ms INTEGER, message TEXT);
+                CREATE INDEX IF NOT EXISTS idx_users_announcements ON users(announcements);
+                CREATE INDEX IF NOT EXISTS idx_users_reminders ON users(reminders);
+            """)
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?) "
+                "ON CONFLICT (version) DO NOTHING", (self.now(),))
+            # Safe additive migration for databases created by earlier releases.
+            for column in ("worship_reminders", "sunnah_fasting_reminders",
+                           "prayer_reminders", "duha_tahajjud_reminders"):
+                self.conn.execute(
+                    f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} INTEGER NOT NULL DEFAULT 0")
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(2,?) "
+                "ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute(
+                "UPDATE users SET fasting_reminders=reminders "
+                "WHERE fasting_reminders=0 AND reminders=1")
+
+    def claim_delivery(self, kind, event, chat_id):
+        with self.lock:
+            try:
+                with self.conn:
+                    self.conn.execute("INSERT INTO deliveries VALUES(?,?,?,?)",
+                                      (kind, event, chat_id, self.now()))
+                return True
+            except self._psycopg.IntegrityError:
+                return False
+
+    def claim_update(self, update_id):
+        with self.lock:
+            try:
+                with self.conn:
+                    self.conn.execute("INSERT INTO processed_updates(update_id,received_at) VALUES(?,?)",
+                                      (int(update_id), self.now()))
+                return True
+            except self._psycopg.IntegrityError:
+                return False
+
+    def health_check(self):
+        with self.lock:
+            self.conn.execute("SELECT 1").fetchone()
+            return True

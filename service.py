@@ -1,117 +1,1122 @@
 from __future__ import annotations
-import logging,os
-from datetime import datetime,timedelta
+
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import date
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
 from hijri_calendar import HijriCalendar
 from moon_rss import fetch_recent_tweets
 from moon_scoring import score_tweet
 from moon_verifier import verify_tweet
+from moon_months import get_next_month
 from storage import Database
 from telegram_api import Telegram
-LAGOS=ZoneInfo("Africa/Lagos");LOG=logging.getLogger(__name__)
+from worship_reminders import due_reminders
+
+LAGOS = ZoneInfo("Africa/Lagos")
+LOG = logging.getLogger(__name__)
+
+
 class MonitorService:
- def __init__(self,path:Path|None=None,db=None):
-  self.db=db or Database(path);self.calendar=HijriCalendar(self.db);self.telegram=Telegram(os.getenv("TELEGRAM_BOT_TOKEN",""));self.admins={x.strip() for x in os.getenv("TELEGRAM_ADMIN_IDS","").split(",") if x.strip()}
- def _send_once(self,kind,event,chat,text):
-  if not self.db.claim_delivery(kind,event,chat):return
-  try:self.telegram.send(chat,text)
-  except Exception as e:
-   self.db.release_delivery(kind,event,chat)
-   self.db.log("ERROR",str(e));LOG.warning("Telegram delivery: %s",e)
- def check_declarations(self,force=False):
-  cur=self.calendar.current()
-  if not cur or not cur["valid"]:return
-  if not force and cur["day"] not in (29,30) and self.db.get_state("monitoring")!="1":return
-  expected=self.calendar.expected_next();url=os.getenv("RSS_URL",f"https://fxtwitter.com/{os.getenv('X_HANDLE','moonsightingng').lstrip('@')}/feed.xml?count={os.getenv('RSS_LIMIT','10')}")
-  try:posts=fetch_recent_tweets(url,int(os.getenv("RSS_LIMIT","10")))
-  except Exception as e:self.db.log("ERROR",f"RSS: {e}");return
-  for post in posts:
-   scored=score_tweet(post,expected);self.db.save_post(post,scored)
-   if not scored["eligible"] or scored["score"]<int(os.getenv("MIN_CANDIDATE_SCORE","15")) or self.db.declaration_exists(post["id"]):continue
-   if not os.getenv("OPENROUTER_API_KEY"):continue # Do not auto-confirm based only on keywords.
-   try:verified=verify_tweet(post,cur["month"],expected["name"],os.environ["OPENROUTER_API_KEY"],os.getenv("OPENROUTER_MODEL",""))
-   except Exception as e:self.db.log("ERROR",f"OpenRouter: {e}");continue
-   if not(verified["is_declaration"] and verified["is_official"] and verified["sighting_confirmed"] and not verified["requires_human_review"]):continue
-   first=verified.get("explicit_start_date") or ((datetime.now(LAGOS).date()+timedelta(days=1)).isoformat() if verified.get("first_day_is_tomorrow") else None)
-   self.db.save_declaration(post["id"],expected["name"],first,verified)
-   if first:self.calendar.apply_declaration(expected["name"],first)
-   msg=f"Official moon-sighting declaration\n\nHijri month: {expected['name']}\nFirst day: {first or 'see source'}\nSource: @{os.getenv('X_HANDLE','moonsightingng')}\n{post.get('link','')}\nChecked: {datetime.now(LAGOS):%Y-%m-%d %H:%M WAT}"
-   for u in self.db.subscribers("announcement"):self._send_once("announcement",str(post["id"]),u["chat_id"],msg)
-   self.db.set_state("monitoring","0");self.db.log("INFO",f"Verified declaration {post['id']}")
- def reminders(self):
-  cur=self.calendar.current()
-  if not cur or cur["day"] not in(13,14):return
-  day=cur["day"];event=f"{cur['month']}:{cur['start_date']}:{day}"
-  text="Reminder: The White Days fasting days are approaching. You can fast tomorrow, the 14th, and on the 15th of this Hijri month. May Allah accept your worship." if day==13 else "Reminder: Tomorrow is the 15th of the Hijri month, the final White Day fasting day. You can fast tomorrow if you wish. May Allah accept your worship."
-  for u in self.db.subscribers("reminder"):
-   if str(day) in u["reminder_days"].split(","):self._send_once("reminder",event,u["chat_id"],text)
- def handle_commands(self):
-  if not self.telegram.token:return
-  try:updates=self.telegram.updates(int(self.db.get_state("telegram_offset") or "0"))
-  except Exception as e:self.db.log("ERROR",str(e));return
-  for update in updates:
-   self.db.set_state("telegram_offset",str(update["update_id"]+1));msg=update.get("message",{});cmd=msg.get("text","").split()[0].split("@")[0];chat=msg.get("chat",{}).get("id");uid=msg.get("from",{}).get("id")
-   if not chat or not uid or not cmd.startswith("/"):continue
-   self.db.upsert_user(chat,uid);response=self.command(chat,cmd,str(uid) in self.admins)
-   if response:
-    try:self.telegram.send(chat,response)
-    except Exception as e:self.db.log("ERROR",str(e))
- def handle_webhook_update(self, update):
-  update_id=update.get("update_id")
-  if update_id is None:
-    raise ValueError("update_id is required")
-  if not self.db.claim_update(update_id):
-    return False
+    def __init__(self, path: Path | None = None, db=None):
+        self.db = db or Database(path)
+        self.calendar = HijriCalendar(self.db)
+        self.telegram = Telegram(os.getenv("TELEGRAM_BOT_TOKEN", ""))
+        ids = os.getenv("TELEGRAM_ADMIN_IDS", "") or os.getenv("TELEGRAM_ADMIN_ID", "")
+        self.admins = {value.strip() for value in ids.split(",") if value.strip()}
+        self._ensure_calendar_initialization()
 
-  callback=update.get("callback_query")
-  if callback:
-    message=callback.get("message") or {}
-    chat=message.get("chat",{}).get("id")
-    uid=(callback.get("from") or {}).get("id")
-    data=callback.get("data","")
-    if chat and uid:
-     self.db.upsert_user(chat,uid)
-     response=self.command(chat,data,str(uid) in self.admins) if data.startswith("/") else None
-     if response:
-      try:self.telegram.send(chat,response)
-      except Exception as e:self.db.log("ERROR",str(e))
-    try:self.telegram.answer_callback_query(callback["id"])
-    except Exception as e:self.db.log("ERROR",str(e))
-    return True
+    def _send_once(self, kind, event, chat, text):
+        if not self.db.claim_delivery(kind, event, chat):
+            return False
+        try:
+            self.telegram.send(chat, text)
+            self.db.log_event("INFO", "telegram", "notification_dispatch",
+                              result="SENT", message=f"{kind}:{event} chat={chat}")
+            return True
+        except Exception as exc:
+            self.db.release_delivery(kind, event, chat)
+            self.db.log("ERROR", str(exc))
+            self.db.log_event("ERROR", "telegram", "notification_dispatch",
+                              result="FAILED", error_code="TELEGRAM_ERROR",
+                              message=f"{kind}:{event} chat={chat}: {exc}")
+            LOG.warning("Telegram delivery: %s", exc)
+            return False
 
-  msg=update.get("message") or {}
-  chat=msg.get("chat",{}).get("id")
-  uid=(msg.get("from") or {}).get("id")
-  text=(msg.get("text") or "").strip()
-  if not chat or not uid or not text.startswith("/"):return True
-  cmd=text.split()[0].split("@")[0]
-  self.db.upsert_user(chat,uid)
-  response=self.command(chat,cmd,str(uid) in self.admins)
-  if response:
-    try:self.telegram.send(chat,response)
-    except Exception as e:self.db.log("ERROR",str(e))
-  return True
- def command(self,chat,cmd,admin):
-  basic={"/start":"Welcome. Use /subscribe for official moon announcements and /reminders_on for White Days reminders. /help lists commands.","/help":"/subscribe /unsubscribe /status /reminders_on /reminders_off /settings"}
-  if cmd in basic:return basic[cmd]
-  if cmd=="/subscribe":self.db.set_user(chat,"announcements",1);return "Moon-sighting announcements enabled."
-  if cmd=="/unsubscribe":self.db.set_user(chat,"announcements",0);return "Moon-sighting announcements disabled."
-  if cmd=="/reminders_on":self.db.set_user(chat,"reminders",1);return "White Days reminders enabled (both notices)."
-  if cmd=="/reminders_off":self.db.set_user(chat,"reminders",0);return "White Days reminders disabled."
-  if cmd=="/settings":return "Reminder options: /reminders_13, /reminders_14, /reminders_both."
-  if cmd in {"/reminders_13","/reminders_14","/reminders_both"}:self.db.set_user(chat,"reminder_days",{"/reminders_13":"13","/reminders_14":"14","/reminders_both":"13,14"}[cmd]);return "Reminder preference saved."
-  if cmd=="/status":
-   u=self.db.user(chat);return f"Announcements: {'on' if u['announcements'] else 'off'}\nReminders: {'on' if u['reminders'] else 'off'} ({u['reminder_days']})"
-  if not admin:return None
-  cur=self.calendar.current()
-  if cmd=="/admin_status":return f"Hijri: {cur or 'not configured'}\nSubscribers: {self.db.counts()}\nMonitoring: {self.db.get_state('monitoring') or '0'}"
-  if cmd=="/admin_monitor_on":self.db.set_state("monitoring","1");return "Monitoring enabled."
-  if cmd=="/admin_monitor_off":self.db.set_state("monitoring","0");return "Monitoring disabled."
-  if cmd=="/admin_fetch":self.check_declarations(True);return "Timeline fetch completed."
-  if cmd=="/admin_test":self.telegram.send(chat,"Test message: Telegram delivery works.");return None
-  return None
- def tick(self,scheduler_only=False):
-  if not scheduler_only:self.handle_commands()
-  self.reminders();now=datetime.now(LAGOS)
-  if now.hour>=int(os.getenv("MONITOR_START_HOUR","22")) or self.db.get_state("monitoring")=="1":self.check_declarations()
+    def _ensure_calendar_initialization(self):
+        current = self.calendar.current()
+        if current and current["valid"]:
+            return
+        if os.getenv("CALENDAR_AUTO_INITIALIZE", "true").strip().lower() not in {"1", "true", "yes"}:
+            return
+        active = self.db.active_initialization()
+        if active:
+            if active["status"] not in {"CONFIRMED", "CANCELLED", "FAILED_RETRY_LIMIT"}:
+                self.db.log_event("INFO", "calendar", "restart_recovery",
+                                  active["initialization_id"], result="RECOVERED",
+                                  message="Recovered persistent calendar initialization after restart.")
+                return
+        self.initialize_calendar()
+
+    def initialize_calendar(self, restart=False):
+        existing = self.db.initialization_status()
+        if existing and existing["status"] not in {"FAILED_RETRY_LIMIT", "CANCELLED", "CONFIRMED"} and not restart:
+            return existing["initialization_id"]
+        max_attempts = max(1, int(os.getenv("CALENDAR_INIT_MAX_RETRIES", "10")))
+        initialization_id = str(uuid.uuid4())
+        self.db.create_initialization(initialization_id, max_attempts)
+        self.db.log_event("INFO", "calendar", "calendar_initialization",
+                          initialization_id, result="STARTED",
+                          message="Automatic calendar initialization started.")
+        return initialization_id
+
+    def cancel_calendar_initialization(self):
+        row = self.db.initialization_status()
+        if not row:
+            return False
+        self.db.update_initialization(row["initialization_id"], status="CANCELLED",
+                                      administrator_review_status="CANCELLED",
+                                      failure_reason="Cancelled by administrator",
+                                      completion_at=datetime.now(LAGOS).isoformat())
+        self.db.log_event("INFO", "calendar", "calendar_initialization",
+                          row["initialization_id"], result="CANCELLED")
+        return True
+
+    def retry_calendar_initialization(self):
+        row = self.db.initialization_status()
+        if row and row["status"] not in {"FAILED_RETRY_LIMIT", "CANCELLED", "NEEDS_ADMIN_REVIEW"}:
+            return row["initialization_id"]
+        return self.initialize_calendar(restart=True)
+
+    def _calendar_initialization_status_text(self):
+        row = self.db.initialization_status()
+        if not row:
+            return "NOT_STARTED"
+        return row["status"]
+
+    def run_calendar_initialization(self, force=False):
+        if not force:
+            current = self.calendar.current()
+            if current and current["valid"]:
+                return
+        row = self.db.initialization_status()
+        if not row:
+            self.initialize_calendar()
+            row = self.db.initialization_status()
+        if row["status"] in {"CONFIRMED", "CANCELLED", "FAILED_RETRY_LIMIT"} and not force:
+            return
+        if not force and row["next_retry_at"]:
+            try:
+                next_retry = datetime.fromisoformat(row["next_retry_at"])
+                if next_retry.tzinfo is None:
+                    next_retry = next_retry.replace(tzinfo=LAGOS)
+                if datetime.now(LAGOS) < next_retry:
+                    return
+            except (TypeError, ValueError):
+                pass
+
+        max_attempts = int(row["max_attempts"])
+        attempt = int(row["attempt_number"]) + 1
+        if attempt > max_attempts:
+            status = "FAILED_RETRY_LIMIT"
+            self.db.update_initialization(
+                row["initialization_id"], status=status,
+                failure_reason=row["failure_reason"] or "Maximum retry count reached",
+                completion_at=datetime.now(LAGOS).isoformat())
+            self.db.log_event("ERROR", "calendar", "retry_exhausted",
+                              row["initialization_id"], attempt_number=attempt - 1,
+                              result=status)
+            self._notify_initialization_admin("Calendar initialization retry limit reached.")
+            return
+
+        started = time.monotonic()
+        retry_minutes = max(1, int(os.getenv("CALENDAR_INIT_RETRY_INTERVAL_MINUTES", "15")))
+        self.db.update_initialization(
+            row["initialization_id"], status="FETCHING",
+            attempt_number=attempt, last_attempt_at=datetime.now(LAGOS).isoformat())
+        url = os.getenv(
+            "MOON_SIGHTING_RSS_URL",
+            f"https://fxtwitter.com/{os.getenv('MOON_SIGHTING_HANDLE', 'moonsightingng').lstrip('@')}/feed.xml"
+            f"?count={os.getenv('RSS_LIMIT', '10')}",
+        )
+        try:
+            posts = fetch_recent_tweets(url, int(os.getenv("RSS_LIMIT", "10")))
+            http_status = posts[0].get("http_status", 200) if posts else 200
+            self.db.update_initialization(
+                row["initialization_id"], last_rss_fetch_status="OK",
+                last_http_status=http_status)
+        except Exception as exc:
+            next_retry = datetime.now(LAGOS) + timedelta(minutes=retry_minutes)
+            self.db.update_initialization(
+                row["initialization_id"], status="NO_USABLE_DATA",
+                last_rss_fetch_status="FAILED", failure_reason=str(exc),
+                next_retry_at=next_retry.isoformat())
+            self.db.log_event("ERROR", "rss", "rss_fetch",
+                              row["initialization_id"], attempt_number=attempt,
+                              error_code="RSS_FETCH_FAILED", duration_ms=int((time.monotonic()-started)*1000),
+                              result="FAILED", message=str(exc))
+            if attempt >= max_attempts:
+                self.run_calendar_initialization(force=True)
+            return
+
+        configured_month = os.getenv("CURRENT_HIJRI_MONTH", "Jumada al-Thani")
+        try:
+            expected = self.calendar.expected_next() or get_next_month(
+                self.calendar.find_month(configured_month))
+        except Exception:
+            try:
+                expected = get_next_month(self.calendar.find_month(configured_month))
+            except Exception:
+                expected = {"name": configured_month, "aliases": [configured_month]}
+
+        handle = os.getenv("MOON_SIGHTING_HANDLE", "moonsightingng").lower().lstrip("@")
+        for post in posts:
+            post_id = str(post.get("id") or post.get("link") or "")
+            scored = score_tweet(post, expected)
+            self.db.save_post(post, scored)
+            self.db.update_initialization(
+                row["initialization_id"], last_candidate_post_id=post_id,
+                last_candidate_score=scored["score"])
+            if not scored["eligible"] or scored["score"] < int(os.getenv("MIN_CANDIDATE_SCORE", "15")):
+                continue
+
+            source_url = str(post.get("link") or "")
+            source_ok = handle.lower() in source_url.lower()
+            if not source_ok:
+                continue
+
+            if os.getenv("OPENROUTER_ENABLED", "true").strip().lower() in {"1", "true", "yes"}:
+                api_key = os.getenv("OPENROUTER_API_KEY", "")
+                if api_key:
+                    self.db.update_initialization(
+                        row["initialization_id"], status="VERIFYING",
+                        llm_verification_status="REQUESTED")
+                    try:
+                        verified = verify_tweet(
+                            post, configured_month, expected["name"],
+                            api_key, os.getenv("OPENROUTER_MODEL", ""),
+                        )
+                        response_json = json.dumps(verified)
+                        self.db.update_initialization(
+                            row["initialization_id"],
+                            llm_verification_status="VALID_JSON",
+                            verification_confidence=verified.get("confidence"),
+                            verification_response=response_json)
+                        valid = (
+                            verified.get("is_declaration")
+                            and verified.get("is_official")
+                            and verified.get("sighting_confirmed")
+                            and not verified.get("requires_human_review")
+                        )
+                        if not valid:
+                            self.db.update_initialization(
+                                row["initialization_id"], status="VERIFICATION_FAILED",
+                                llm_verification_status="REJECTED",
+                                failure_reason=verified.get("reason", "Verification rejected"))
+                            continue
+                    except Exception as exc:
+                        self.db.update_initialization(
+                            row["initialization_id"], status="VERIFICATION_FAILED",
+                            llm_verification_status="FAILED",
+                            failure_reason=str(exc))
+                        self.db.log_event("ERROR", "llm", "llm_verification",
+                                          row["initialization_id"], candidate_post_id=post_id,
+                                          attempt_number=attempt, error_code="LLM_INVALID",
+                                          result="FAILED", message=str(exc))
+                        continue
+                else:
+                    self.db.update_initialization(
+                        row["initialization_id"], status="VERIFICATION_FAILED",
+                        llm_verification_status="DISABLED",
+                        failure_reason="OpenRouter API key is not configured")
+                    continue
+            else:
+                continue
+
+            declared_month = verified.get("declared_month") or expected["name"]
+            try:
+                declared_month = self.calendar.find_month(declared_month)
+            except Exception:
+                continue
+            if self.calendar.find_month(declared_month) != expected["name"]:
+                continue
+
+            first_day = verified.get("explicit_start_date")
+            if not first_day and verified.get("first_day_is_tomorrow"):
+                pub_date = self._parse_publication_date(post.get("pubDate"))
+                if pub_date:
+                    first_day = (pub_date.date() + timedelta(days=1)).isoformat()
+                else:
+                    first_day = None
+            if not first_day:
+                self.db.update_initialization(
+                    row["initialization_id"], status="NEEDS_ADMIN_REVIEW",
+                    administrator_review_status="PENDING",
+                    failure_reason="Gregorian first day could not be established")
+                self._notify_initialization_admin(
+                    f"Candidate {post_id} needs administrator confirmation.")
+                return
+
+            try:
+                date.fromisoformat(first_day)
+            except ValueError:
+                continue
+
+            year = int(os.getenv("HIJRI_ANCHOR_YEAR")) if os.getenv("HIJRI_ANCHOR_YEAR") else None
+            if year is None:
+                year = int(self.db.get_state("hijri_year") or "0") or None
+            if year is None:
+                self.db.update_initialization(
+                    row["initialization_id"], status="NEEDS_ADMIN_REVIEW",
+                    administrator_review_status="PENDING",
+                    failure_reason="Hijri year could not be established safely",
+                    verification_response=response_json)
+                self._notify_initialization_admin(
+                    f"Candidate {post_id} establishes a date pair but needs the Hijri year confirmed.")
+                self.db.set_state("pending_initialization_confirmation", json.dumps({
+                    "initialization_id": row["initialization_id"], "post_id": post_id,
+                    "month": declared_month, "gregorian": first_day,
+                    "source": "official declaration", "verification": verified,
+                }))
+                return
+
+            self.calendar.set_confirmed_month(
+                declared_month, 1, year, first_day,
+                reason="Verified official moon-sighting declaration",
+                source=f"official declaration: {source_url}",
+            )
+            self.db.save_declaration(post_id, declared_month, first_day, verified)
+            final_pair = f"1 {declared_month} {year} AH / {first_day}"
+            self.db.update_initialization(
+                row["initialization_id"], status="CONFIRMED",
+                final_calendar_anchor=final_pair, administrator_review_status="CONFIRMED",
+                completion_at=datetime.now(LAGOS).isoformat(),
+                next_retry_at=None, failure_reason=None)
+            self.db.log_event("INFO", "calendar", "calendar_initialization",
+                              row["initialization_id"], candidate_post_id=post_id,
+                              attempt_number=attempt, result="CONFIRMED",
+                              message=final_pair)
+            self._notify_initialization_admin(
+                f"Calendar initialization confirmed: {final_pair}")
+            return
+
+        next_retry = datetime.now(LAGOS) + timedelta(minutes=retry_minutes)
+        status = "NO_USABLE_DATA"
+        failure = "No usable official declaration found in the RSS feed."
+        if attempt >= max_attempts:
+            status = "FAILED_RETRY_LIMIT"
+            failure = "Maximum retry count reached; no usable official declaration found."
+            next_retry = None
+        self.db.update_initialization(
+            row["initialization_id"], status=status, next_retry_at=(
+                next_retry.isoformat() if next_retry else None),
+            failure_reason=failure)
+        self.db.log_event("INFO", "rss", "rss_fetch",
+                          row["initialization_id"], attempt_number=attempt,
+                          duration_ms=int((time.monotonic()-started)*1000),
+                          result=status, message=failure)
+        if status == "FAILED_RETRY_LIMIT":
+            self.db.update_initialization(
+                row["initialization_id"], completion_at=datetime.now(LAGOS).isoformat())
+            self._notify_initialization_admin("Calendar initialization retry limit reached.")
+
+    def _parse_publication_date(self, value):
+        if not value:
+            return None
+        try:
+            from email.utils import parsedate_to_datetime
+            pub = parsedate_to_datetime(str(value))
+            if pub.tzinfo is None:
+                pub = pub.replace(tzinfo=LAGOS)
+            return pub.astimezone(LAGOS)
+        except Exception:
+            return None
+
+    def _notify_initialization_admin(self, text):
+        for admin in self.admins:
+            try:
+                self.telegram.send(int(admin), text)
+            except Exception as exc:
+                self.db.log_event("ERROR", "telegram", "notification_dispatch",
+                                  result="FAILED", error_code="TELEGRAM_ERROR",
+                                  message=str(exc))
+
+    def check_declarations(self, force=False):
+        current = self.calendar.current()
+        if not current or not current["valid"]:
+            return
+        if not force and current["day"] not in (29, 30) and self.db.get_state("monitoring") != "1":
+            return
+
+        expected = self.calendar.expected_next()
+        url = os.getenv(
+            "RSS_URL",
+            f"https://fxtwitter.com/{os.getenv('X_HANDLE', 'moonsightingng').lstrip('@')}/feed.xml"
+            f"?count={os.getenv('RSS_LIMIT', '10')}",
+        )
+        try:
+            posts = fetch_recent_tweets(url, int(os.getenv("RSS_LIMIT", "10")))
+            self.db.set_state("last_rss_fetch", datetime.now(LAGOS).isoformat())
+        except Exception as exc:
+            self.db.log("ERROR", f"RSS: {exc}")
+            return
+
+        for post in posts:
+            scored = score_tweet(post, expected)
+            self.db.save_post(post, scored)
+            if (not scored["eligible"]
+                    or scored["score"] < int(os.getenv("MIN_CANDIDATE_SCORE", "15"))
+                    or self.db.declaration_exists(post["id"])):
+                continue
+            if not os.getenv("OPENROUTER_API_KEY"):
+                continue
+            try:
+                verified = verify_tweet(
+                    post, current["month"], expected["name"],
+                    os.environ["OPENROUTER_API_KEY"],
+                    os.getenv("OPENROUTER_MODEL", ""),
+                )
+            except Exception as exc:
+                self.db.log("ERROR", f"OpenRouter: {exc}")
+                continue
+            if not (
+                verified["is_declaration"]
+                and verified["is_official"]
+                and verified["sighting_confirmed"]
+                and not verified["requires_human_review"]
+            ):
+                continue
+
+            first = verified.get("explicit_start_date")
+            if not first and verified.get("first_day_is_tomorrow"):
+                first = (datetime.now(LAGOS).date() + timedelta(days=1)).isoformat()
+            self.db.save_declaration(post["id"], expected["name"], first, verified)
+            self.db.set_state("last_declaration_detected", datetime.now(LAGOS).isoformat())
+            msg = (
+                "Official moon-sighting declaration\n\n"
+                f"Hijri month: {expected['name']}\n"
+                f"First day: {first or 'see source'}\n"
+                f"Source: @{os.getenv('X_HANDLE', 'moonsightingng')}\n"
+                f"{post.get('link', '')}\n"
+                f"Checked: {datetime.now(LAGOS):%Y-%m-%d %H:%M WAT}"
+            )
+
+            if os.getenv("AUTO_CONFIRM_MONTH", "false").strip().lower() in {"1", "true", "yes"} and first:
+                year = int(current["year"])
+                if expected["name"] == "Muharram":
+                    year += 1
+                self.calendar.set_confirmed_month(
+                    expected["name"], 1, year, first,
+                    reason="Verified official moon-sighting declaration",
+                    source="verified official declaration",
+                )
+                self.db.set_state("monitoring", "0")
+                self.db.log("INFO", f"Verified declaration {post['id']}")
+                for user in self.db.subscribers("announcement"):
+                    self._send_once("announcement", str(post["id"]), user["chat_id"], msg)
+            else:
+                self.db.set_state("pending_declaration", json.dumps({
+                    "post_id": str(post["id"]),
+                    "month": expected["name"],
+                    "first_day": first,
+                    "link": post.get("link", ""),
+                }))
+                for admin in self.admins:
+                    self.telegram.send(
+                        int(admin),
+                        "Verified declaration awaiting confirmation:\n\n" + msg
+                        + "\n\nUse /admin_confirmmonth "
+                        + f"{expected['name']} 1448 {first or 'YYYY-MM-DD'}",
+                    )
+            return
+
+    def reminders(self):
+        current = self.calendar.current()
+        if not current or current["day"] not in (13, 14):
+            return
+        day = current["day"]
+        event = f"{current['month']}:{current['start_date']}:{day}"
+        if day == 13:
+            text = (
+                "Assalamu Alaikum.\n\nThe White Days fasting period is here.\n"
+                "Tomorrow is the 14th of the Hijri month, followed by the 15th.\n"
+                "May Allah accept your fasting and worship."
+            )
+        else:
+            text = (
+                "Assalamu Alaikum.\n\nTomorrow is the 15th of the Hijri month, "
+                "the final White Day.\nYou may fast tomorrow if you wish.\n"
+                "May Allah accept your fasting and worship."
+            )
+        for user in self.db.subscribers("reminder"):
+            if str(day) in user["reminder_days"].split(","):
+                self._send_once("reminder", event, user["chat_id"], text)
+
+    @staticmethod
+    def _user_timezone(user):
+        """Return a safe IANA zone, preserving Africa/Lagos as the fallback."""
+        configured = os.getenv("TIMEZONE", "Africa/Lagos")
+        try:
+            return ZoneInfo(str(user["timezone"] or configured))
+        except Exception:
+            LOG.warning("Invalid timezone for chat %s: %r; using %s",
+                        user["chat_id"], user["timezone"], configured)
+            try:
+                return ZoneInfo(configured)
+            except Exception:
+                return LAGOS
+
+    def worship_reminders(self, now=None):
+        """Dispatch due local-time worship reminders with durable per-user keys."""
+        now = now or datetime.now(ZoneInfo("UTC"))
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=ZoneInfo("UTC"))
+        grace = max(0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
+        for user in self.db.subscribers("worship"):
+            local_now = now.astimezone(self._user_timezone(user))
+            for reminder_id, category, text in due_reminders(local_now, grace):
+                enabled = {
+                    "fasting": "sunnah_fasting_reminders",
+                    "prayer": "prayer_reminders",
+                    "special": "duha_tahajjud_reminders",
+                }[category]
+                if not user[enabled]:
+                    continue
+                event = f"{reminder_id}:{local_now.date().isoformat()}:{local_now.tzinfo.key}"
+                self._send_once("worship_reminder", event, user["chat_id"], text)
+
+    def daily_broadcasts(self):
+        now = datetime.now(LAGOS)
+        hour = int(os.getenv("DAILY_HIJRI_HOUR", "6"))
+        if now.hour != hour:
+            return
+        current = self.calendar.current(now)
+        if not current:
+            return
+        event = now.date().isoformat()
+        text = (
+            "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\nToday's Islamic Date\n\n"
+            f"{current['day']} {current['month']} {current['year']} AH\n"
+            f"{now:%A, %d %B %Y}\n\n"
+            f"Calendar Status: {current['status'].title()}\n"
+            "May Allah bless your day."
+        )
+        for user in self.db.subscribers("daily"):
+            self._send_once("daily_hijri", event, user["chat_id"], text)
+        self.db.set_state("last_daily_broadcast", now.isoformat())
+
+    def handle_commands(self):
+        if not self.telegram.token:
+            return
+        try:
+            updates = self.telegram.updates(int(self.db.get_state("telegram_offset") or "0"))
+        except Exception as exc:
+            self.db.log("ERROR", str(exc))
+            return
+        for update in updates:
+            self.db.set_state("telegram_offset", str(update["update_id"] + 1))
+            message = update.get("message", {})
+            chat = message.get("chat", {}).get("id")
+            uid = message.get("from", {}).get("id")
+            text = (message.get("text") or "").strip()
+            if not chat or not uid or not text:
+                continue
+            self.db.upsert_user(chat, uid)
+            response = self.command(chat, text, str(uid) in self.admins)
+            if response:
+                try:
+                    self.telegram.send(chat, response)
+                except Exception as exc:
+                    self.db.log("ERROR", str(exc))
+
+    def handle_webhook_update(self, update):
+        update_id = update.get("update_id")
+        if update_id is None:
+            raise ValueError("update_id is required")
+        if not self.db.claim_update(update_id):
+            return False
+        self.db.register_telegram_update(update)
+        self.db.log_event("INFO", "telegram", "webhook_update",
+                          telegram_update_id=update_id, result="RECEIVED",
+                          message="Telegram webhook update received.")
+
+        callback = update.get("callback_query")
+        if callback:
+            message = callback.get("message") or {}
+            chat = message.get("chat", {}).get("id")
+            uid = (callback.get("from") or {}).get("id")
+            data = callback.get("data", "")
+            if chat and uid:
+                self.db.upsert_user(chat, uid)
+                response = self.command(chat, data, str(uid) in self.admins)
+                if response:
+                    try:
+                        self.telegram.send(chat, response)
+                    except Exception as exc:
+                        self.db.log("ERROR", str(exc))
+            try:
+                self.telegram.answer_callback_query(callback["id"])
+            except Exception as exc:
+                self.db.log("ERROR", str(exc))
+            return True
+
+        message = update.get("message") or {}
+        chat = message.get("chat", {}).get("id")
+        uid = (message.get("from") or {}).get("id")
+        text = (message.get("text") or "").strip()
+        if not chat or not uid or not text:
+            return True
+        self.db.upsert_user(chat, uid)
+        response = self.command(chat, text, str(uid) in self.admins)
+        if response:
+            try:
+                self.telegram.send(chat, response)
+            except Exception as exc:
+                self.db.log("ERROR", str(exc))
+        return True
+
+    def _parse_hijri(self, text):
+        match = re.search(r"(\d{1,2})\s+(.+?)\s+(\d{4})", text, re.I)
+        if not match:
+            raise ValueError("Use: 17 Jumada al-Thani 1448")
+        day = int(match.group(1))
+        month = match.group(2).strip()
+        year = int(match.group(3))
+        month = self.calendar.find_month(month)
+        return day, month, year
+
+    def _pending(self, chat, payload, prompt, administrator_id):
+        self.db.set_state(f"pending_admin_action:{chat}", json.dumps(payload))
+        return prompt + "\n\nReply /admin_confirm or /admin_cancel."
+
+    def _confirm_pending(self, chat, administrator_id):
+        raw = self.db.get_state(f"pending_admin_action:{chat}")
+        if not raw:
+            return "No pending calendar change."
+        payload = json.loads(raw)
+        kind = payload["kind"]
+        if kind == "hijri_pair":
+            self.calendar.set_hijri_pair(
+                payload["day"], payload["month"], payload["year"], payload["gregorian"],
+                administrator_id, payload["reason"], "administrator",
+            )
+        elif kind == "confirmed_month":
+            self.calendar.set_confirmed_month(
+                payload["month"], 1, payload["year"], payload["gregorian"],
+                administrator_id, payload["reason"], "official declaration",
+            )
+        else:
+            return "Unknown pending calendar change."
+        self.db.set_state(f"pending_admin_action:{chat}", "")
+        return "Calendar change confirmed and saved."
+
+    def _admin_manual(self):
+        return (
+            "Administrator Manual\n\n"
+            "MONITORING\n"
+            "/admin_status\n"
+            "/admin_monitor_on\n"
+            "/admin_monitor_off\n"
+            "/admin_fetch\n"
+            "/admin_test\n\n"
+            "CALENDAR\n"
+            "/admin_date or /admin_calendarstatus\n"
+            "/admin_calendarhistory\n"
+            "/admin_setdate 16 Jumada al-Thani 1448 2026-12-06\n"
+            "/admin_sethijri 17 Rajab 1448\n"
+            "/admin_setgregorian 2026-12-07\n"
+            "/admin_confirmmonth Rajab 1448 2026-12-07\n"
+            "/admin_confirm\n"
+            "/admin_cancel\n\n"
+            "INITIALIZATION\n"
+            "/admin_initcalendar\n"
+            "/admin_initstatus\n"
+            "/admin_retryinit\n"
+            "/admin_cancelinit\n"
+            "/admin_candidates\n"
+            "/admin_verifycandidate POST_ID\n"
+            "/admin_confirmcalendar 1448\n"
+            "/admin_logs\n"
+            "USERS\n"
+            "/admin_users\n"
+            "/admin_user TELEGRAM_ID\n\n"
+            "Calendar changes are pending until /admin_confirm is sent. "
+            "Use /admin_cancel to discard a pending change."
+        )
+
+    def command(self, chat, text, admin):
+        raw = (text or "").strip()
+        cmd = raw.split()[0].split("@")[0].lower()
+
+        if cmd == "/start":
+            return (
+                "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\n"
+                "Welcome to the Hijri Calendar & Moon-Sighting Reminder Bot.\n\n"
+                "Use /date for today's Islamic date, /subscribe for moon-sighting "
+                "alerts, /daily_on for daily updates, and /reminders_on for White Days "
+                "reminders. Use /worship_on for the daily worship reminders.\n\n/help displays all commands.\n\n"
+                "/privacy explains stored Telegram information."
+            )
+        if cmd == "/privacy":
+            return os.getenv(
+                "PRIVACY_NOTICE",
+                "This bot stores your Telegram user ID, available profile details, private chat ID, "
+                "interaction timestamps, notification preferences, and time zone preference. "
+                "It uses this information to prevent duplicate notifications and provide requested "
+                "calendar reminders. It does not collect phone numbers or email addresses.",
+            )
+        if cmd in {"/help"}:
+            manual = (
+                "Hijri Calendar Bot - Help\n\n"
+                "DATE\n/date, /hijri, /today\n\n"
+                "NOTIFICATIONS\n/subscribe /unsubscribe\n/daily_on /daily_off\n"
+                "/reminders_on /reminders_off\n/reminders_13 /reminders_14 /reminders_both\n"
+                "/worship_on /worship_off\n/fasting_on /fasting_off\n"
+                "/prayer_on /prayer_off\n/duha_tahajjud_on /duha_tahajjud_off\n"
+                "/timezone AREA/CITY\n/settings /status /privacy"
+            )
+            if admin:
+                manual += "\n\n" + self._admin_manual()
+            return manual
+        if cmd in {"/date", "/hijri", "/today"} or raw.lower() in {
+            "what is today's hijri date?",
+            "what date is it in islam today?",
+            "what is today's islamic calendar date?",
+        }:
+            current = self.calendar.current()
+            if not current:
+                status = self._calendar_initialization_status_text()
+                if status == "FAILED_RETRY_LIMIT":
+                    return (
+                        "The Hijri calendar has not yet been confirmed.\n\n"
+                        "The administrator has been notified, and the calendar is awaiting verification.\n"
+                        "The Gregorian date is available, but an official Hijri date has not yet been established."
+                    )
+                return (
+                    "Today's Hijri date is currently being verified.\n\n"
+                    "The bot is checking the official moon-sighting announcements to establish "
+                    "a reliable Hijri-Gregorian date.\nPlease check again shortly."
+                )
+            if not current["valid"]:
+                return (
+                    f"Calendar needs review. Month: {current['month']} {current['year']} AH.\n"
+                    f"Calculated Hijri day: {current['day']}."
+                )
+            return (
+                "Today's Date\n\n"
+                f"Hijri: {current['day']} {current['month']} {current['year']} AH\n"
+                f"Gregorian: {datetime.now(LAGOS):%A, %d %B %Y}\n"
+                f"Calendar Status: {current['status'].title()}\n"
+                "Timezone: Africa/Lagos"
+            )
+
+        if cmd == "/subscribe":
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            self.db.set_user(chat, "announcements", 1)
+            return "Moon-sighting announcements enabled."
+        if cmd == "/unsubscribe":
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            self.db.set_user(chat, "announcements", 0)
+            return "Moon-sighting announcements disabled."
+        if cmd == "/daily_on":
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            self.db.set_user(chat, "daily_hijri", 1)
+            return "Daily Hijri date updates enabled."
+        if cmd == "/daily_off":
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            self.db.set_user(chat, "daily_hijri", 0)
+            return "Daily Hijri date updates disabled."
+        if cmd in {"/reminders_on", "/reminders_off"}:
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            enabled = 1 if cmd == "/reminders_on" else 0
+            self.db.set_user(chat, "fasting_reminders", enabled)
+            self.db.set_user(chat, "reminders", enabled)
+            return "White Days fasting reminders enabled." if enabled else "White Days fasting reminders disabled."
+        if cmd in {"/reminders_13", "/reminders_14", "/reminders_both"}:
+            value = {"/reminders_13": "13", "/reminders_14": "14", "/reminders_both": "13,14"}[cmd]
+            self.db.set_user(chat, "reminder_days", value)
+            return "Reminder preference saved."
+        if cmd in {"/worship_on", "/worship_off"}:
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            enabled = 1 if cmd == "/worship_on" else 0
+            self.db.set_user(chat, "worship_reminders", enabled)
+            if enabled:
+                for field in ("sunnah_fasting_reminders", "prayer_reminders",
+                              "duha_tahajjud_reminders"):
+                    self.db.set_user(chat, field, 1)
+            return ("Worship reminders enabled: prayer, Duha/Tahajjud, and Sunnah fasting. "
+                    "Use the individual commands to tailor them.") if enabled else (
+                    "All worship reminders are disabled. Your individual choices are saved.")
+        if cmd in {"/fasting_on", "/fasting_off"}:
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            enabled = 1 if cmd == "/fasting_on" else 0
+            self.db.set_user(chat, "sunnah_fasting_reminders", enabled)
+            if enabled:
+                self.db.set_user(chat, "worship_reminders", 1)
+            return "Sunnah Monday/Thursday fasting reminders enabled." if enabled else "Sunnah Monday/Thursday fasting reminders disabled."
+        if cmd in {"/prayer_on", "/prayer_off"}:
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            enabled = 1 if cmd == "/prayer_on" else 0
+            self.db.set_user(chat, "prayer_reminders", enabled)
+            if enabled:
+                self.db.set_user(chat, "worship_reminders", 1)
+            return "Daily prayer and Nawafil reminders enabled." if enabled else "Daily prayer and Nawafil reminders disabled."
+        if cmd in {"/duha_tahajjud_on", "/duha_tahajjud_off"}:
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            enabled = 1 if cmd == "/duha_tahajjud_on" else 0
+            self.db.set_user(chat, "duha_tahajjud_reminders", enabled)
+            if enabled:
+                self.db.set_user(chat, "worship_reminders", 1)
+            return "Solatul Duha and Tahajjud reminders enabled." if enabled else "Solatul Duha and Tahajjud reminders disabled."
+        if cmd == "/timezone":
+            if len(raw.split(maxsplit=1)) != 2:
+                return "Use an IANA timezone, for example: /timezone Africa/Lagos"
+            zone = raw.split(maxsplit=1)[1].strip()
+            try:
+                ZoneInfo(zone)
+            except Exception:
+                return "That timezone is not recognised. Use an IANA name such as Africa/Lagos."
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
+            self.db.set_user(chat, "timezone", zone)
+            return f"Timezone saved: {zone}. Future worship reminders will use this local time."
+        if cmd == "/settings":
+            user = self.db.user(chat)
+            if not user:
+                return "No notification settings found."
+            return (
+                "Your Notification Settings\n\n"
+                f"Daily Hijri Date: {'ON' if user['daily_hijri'] else 'OFF'}\n"
+                f"Moon-Sighting Alerts: {'ON' if user['announcements'] else 'OFF'}\n"
+                f"Fasting Reminders: {'ON' if user['fasting_reminders'] else 'OFF'}\n"
+                f"13th Reminder: {'ON' if '13' in user['reminder_days'].split(',') else 'OFF'}\n"
+                f"14th Reminder: {'ON' if '14' in user['reminder_days'].split(',') else 'OFF'}\n"
+                f"Worship Reminders: {'ON' if user['worship_reminders'] else 'OFF'}\n"
+                f"Sunnah Fasting (Mon/Thu): {'ON' if user['sunnah_fasting_reminders'] else 'OFF'}\n"
+                f"Prayer & Nawafil: {'ON' if user['prayer_reminders'] else 'OFF'}\n"
+                f"Duha & Tahajjud: {'ON' if user['duha_tahajjud_reminders'] else 'OFF'}\n"
+                f"Timezone: {user['timezone']}"
+            )
+        if cmd == "/status":
+            user = self.db.user(chat)
+            if not user:
+                return "No status found."
+            return (
+                f"Announcements: {'on' if user['announcements'] else 'off'}\n"
+                f"Daily Hijri: {'on' if user['daily_hijri'] else 'off'}\n"
+                f"Fasting reminders: {'on' if user['fasting_reminders'] else 'off'} "
+                f"({user['reminder_days']})\n"
+                f"Worship reminders: {'on' if user['worship_reminders'] else 'off'}\n"
+                f"Timezone: {user['timezone']}"
+            )
+
+        if not admin:
+            return None
+
+        if cmd in {"/admin_help", "/admin_manual", "/admin"}:
+            return self._admin_manual()
+        if cmd == "/admin_confirm":
+            return self._confirm_pending(chat, chat)
+        if cmd == "/admin_confirmcalendar":
+            raw_pending = self.db.get_state("pending_initialization_confirmation")
+            if not raw_pending:
+                return "No verified calendar date is awaiting confirmation."
+            payload = json.loads(raw_pending)
+            year_raw = raw.split(maxsplit=1)[1].strip() if len(raw.split()) > 1 else ""
+            year_match = re.search(r"\b(14\d{2})\b", year_raw)
+            if not year_match:
+                return "Use: /admin_confirmcalendar 1448"
+            year = int(year_match.group(1))
+            self.calendar.set_confirmed_month(
+                payload["month"], 1, year, payload["gregorian"],
+                chat, "Administrator confirmed verified declaration",
+                "verified official declaration",
+            )
+            row = self.db.initialization_status()
+            if row:
+                pair = f"1 {payload['month']} {year} AH / {payload['gregorian']}"
+                self.db.update_initialization(
+                    row["initialization_id"], status="CONFIRMED",
+                    final_calendar_anchor=pair, administrator_review_status="CONFIRMED",
+                    completion_at=datetime.now(LAGOS).isoformat(),
+                    failure_reason=None)
+            self.db.set_state("pending_initialization_confirmation", "")
+            self.db.log_event("INFO", "calendar", "admin_confirm",
+                              telegram_update_id=chat, result="CONFIRMED",
+                              message=f"1 {payload['month']} {year} AH / {payload['gregorian']}")
+            return "Calendar change confirmed and saved."
+        if cmd == "/admin_cancel":
+            self.db.set_state(f"pending_admin_action:{chat}", "")
+            return "Calendar change cancelled."
+        if cmd == "/admin_date" or cmd == "/admin_calendarstatus":
+            current = self.calendar.current()
+            if not current:
+                return "Calendar has not been configured."
+            return (
+                "Current Calendar State\n\n"
+                f"Hijri Date: {current['day']} {current['month']} {current['year']} AH\n"
+                f"Gregorian Date: {datetime.now(LAGOS):%Y-%m-%d}\n"
+                "Timezone: Africa/Lagos\n"
+                f"Calendar Source: {current['source']}\n"
+                f"Calendar Status: {current['status'].title()}\n"
+                f"Next Month: {self.calendar.expected_next()['name']}"
+            )
+        if cmd == "/admin_status":
+            current = self.calendar.current()
+            counts = self.db.counts()
+            try:
+                db_healthy = "connected" if self.db.health_check() else "unavailable"
+            except Exception:
+                db_healthy = "unavailable"
+            return (
+                f"Hijri: {current or 'not configured'}\n"
+                f"Subscribers: {counts}\n"
+                f"Monitoring: {self.db.get_state('monitoring') or '0'}\n"
+                f"CloudSync/Database: {db_healthy}\n"
+                f"Last RSS fetch: {self.db.get_state('last_rss_fetch') or 'never'}\n"
+                f"Last declaration: {self.db.get_state('last_declaration_detected') or 'never'}\n"
+                f"Last daily broadcast: {self.db.get_state('last_daily_broadcast') or 'never'}"
+            )
+        if cmd == "/admin_monitor_on":
+            self.db.set_state("monitoring", "1")
+            return "Monitoring enabled."
+        if cmd == "/admin_monitor_off":
+            self.db.set_state("monitoring", "0")
+            return "Monitoring disabled."
+        if cmd == "/admin_fetch":
+            self.check_declarations(True)
+            return "Timeline fetch completed."
+        if cmd == "/admin_initcalendar":
+            initialization_id = self.initialize_calendar(restart=True)
+            self.run_calendar_initialization(force=True)
+            return f"Calendar initialization started: {initialization_id}"
+        if cmd == "/admin_retryinit":
+            initialization_id = self.retry_calendar_initialization()
+            self.run_calendar_initialization(force=True)
+            return f"Calendar initialization resumed: {initialization_id}"
+        if cmd == "/admin_cancelinit":
+            return "Calendar initialization cancelled." if self.cancel_calendar_initialization() else "No initialization workflow found."
+        if cmd == "/admin_initstatus":
+            row = self.db.initialization_status()
+            if not row:
+                return "NOT_STARTED"
+            return (
+                f"State: {row['status']}\nAttempt: {row['attempt_number']}/{row['max_attempts']}\n"
+                f"Last fetch: {row['last_attempt_at'] or 'never'}\n"
+                f"Next retry: {row['next_retry_at'] or 'none'}\n"
+                f"Last candidate: {row['last_candidate_post_id'] or 'none'} "
+                f"(score {row['last_candidate_score'] or 0})\n"
+                f"LLM: {row['llm_verification_status'] or 'not run'}\n"
+                f"Anchor: {row['final_calendar_anchor'] or 'not confirmed'}\n"
+                f"Failure: {row['failure_reason'] or 'none'}"
+            )
+        if cmd == "/admin_users":
+            counts = self.db.counts()
+            args = raw.split(maxsplit=1)
+            users = self.db.search_users(args[1].strip() if len(args) == 2 else "", 20)
+            lines = [f"Registered users: {counts['users']}", f"Announcement subscribers: {counts['announcements']}",
+                     f"Daily Hijri subscribers: {counts['daily_hijri']}",
+                     f"Fasting reminder subscribers: {counts['fasting_reminders']}", ""]
+            for user in users:
+                lines.append(
+                    f"{user['user_id']} | @{user['username'] or '-'} | "
+                    f"{user['display_name'] or '-'} | last: {user['last_interaction_at'] or '-'}")
+            return "\n".join(lines)
+        if cmd == "/admin_user":
+            args = raw.split(maxsplit=1)
+            if len(args) != 2:
+                return "Use: /admin_user TELEGRAM_ID"
+            users = self.db.search_users(args[1].strip(), 1)
+            if not users:
+                return "User not found."
+            user = users[0]
+            return (
+                f"Telegram ID: {user['user_id']}\nUsername: @{user['username'] or '-'}\n"
+                f"Name: {user['display_name'] or '-'}\nLanguage: {user['language_code'] or '-'}\n"
+                f"Registered: {user['registered_at']}\nFirst interaction: {user['first_interaction_at']}\n"
+                f"Last interaction: {user['last_interaction_at']}\n"
+                f"Last command: {user['last_command'] or '-'}\n"
+                f"Chat type: {user['last_known_chat_type'] or '-'}\n"
+                f"Announcements: {user['announcements']}\nDaily: {user['daily_hijri']}\n"
+                f"Fasting reminders: {user['fasting_reminders']}"
+            )
+        if cmd == "/admin_logs":
+            rows = self.db.recent_events(20)
+            if not rows:
+                return "No structured application events recorded."
+            return "\n".join(
+                f"{row['created_at']} [{row['level']}] {row['component']}/{row['event_type']} "
+                f"{row['result'] or '-'} {row['message'] or ''}"
+                for row in rows)
+        if cmd == "/admin_candidates":
+            with self.db.lock:
+                rows = self.db.conn.execute(
+                    "SELECT post_id,title,url,published_at,score,matched,seen_at "
+                    "FROM posts ORDER BY seen_at DESC LIMIT 20").fetchall()
+            if not rows:
+                return "No candidate posts have been stored."
+            return "\n".join(
+                f"{row['post_id']} score={row['score']} - {row['title'] or row['url'] or 'post'}"
+                for row in rows)
+        if cmd == "/admin_verifycandidate":
+            args = raw.split(maxsplit=1)
+            if len(args) != 2:
+                return "Use: /admin_verifycandidate POST_ID"
+            post_id = args[1].strip()
+            with self.db.lock:
+                row = self.db.conn.execute(
+                    "SELECT * FROM posts WHERE post_id=?", (post_id,)).fetchone()
+            if not row:
+                return "Candidate post not found."
+            row = dict(row)
+            init_row = self.db.initialization_status()
+            if not init_row:
+                init_id = self.initialize_calendar(restart=True)
+            else:
+                init_id = init_row["initialization_id"]
+            self.db.update_initialization(
+                init_id, status="VERIFYING", last_candidate_post_id=post_id,
+                llm_verification_status="ADMIN_REVERIFY_REQUESTED")
+            self.db.log_event("INFO", "calendar", "candidate_reverification",
+                              candidate_post_id=post_id, result="REQUESTED",
+                              message="Administrator requested candidate re-verification.")
+            return f"Re-verification requested for candidate {post_id}. Use /admin_initstatus for progress."
+        if cmd == "/admin_test":
+            self.telegram.send(chat, "Test message: Telegram delivery works.")
+            return None
+
+        if cmd == "/admin_calendarhistory":
+            rows = self.db.calendar_history()
+            if not rows:
+                return "No calendar corrections have been recorded."
+            lines = ["Recent Calendar History"]
+            for row in rows:
+                lines.append(
+                    f"{row['created_at']} - {row['previous_pair'] or 'unknown'} -> "
+                    f"{row['new_pair']} (by {row['administrator_id'] or 'unknown'})"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/admin_setdate":
+            args = raw.split(maxsplit=1)[1].strip() if " " in raw else ""
+            gregorian_match = re.search(r"(20\d{2}-\d{2}-\d{2})", args)
+            if not gregorian_match:
+                return "Use: /admin_setdate 16 Jumada al-Thani 1448 2026-12-06"
+            gregorian = gregorian_match.group(1)
+            hijri_text = args[:gregorian_match.start()].strip()
+            day, month, year = self._parse_hijri(hijri_text)
+            payload = {
+                "kind": "hijri_pair", "day": day, "month": month,
+                "year": year, "gregorian": gregorian,
+                "reason": "Administrator date correction",
+            }
+            previous = self.calendar.current()
+            previous_text = (
+                f"{previous['day']} {previous['month']} {previous['year']} AH"
+                if previous else "not configured"
+            )
+            return self._pending(
+                chat, payload,
+                f"You are about to update the calendar:\n\nPrevious: {previous_text}\n"
+                f"New: {day} {month} {year} AH / {gregorian}",
+                chat,
+            )
+
+        if cmd == "/admin_sethijri":
+            args = raw.split(maxsplit=1)[1].strip() if " " in raw else ""
+            day, month, year = self._parse_hijri(args)
+            gregorian = datetime.now(LAGOS).date().isoformat()
+            payload = {
+                "kind": "hijri_pair", "day": day, "month": month,
+                "year": year, "gregorian": gregorian,
+                "reason": "Administrator Hijri date correction",
+            }
+            return self._pending(
+                chat, payload,
+                f"New Hijri date: {day} {month} {year} AH\n"
+                f"Gregorian anchor: {gregorian}",
+                chat,
+            )
+
+        if cmd == "/admin_setgregorian":
+            args = raw.split(maxsplit=1)[1].strip() if " " in raw else ""
+            gregorian_match = re.search(r"(20\d{2}-\d{2}-\d{2})", args)
+            if not gregorian_match:
+                return "Use: /admin_setgregorian 2026-12-07"
+            gregorian = gregorian_match.group(1)
+            current = self.calendar.current()
+            if not current:
+                return "Configure the Hijri anchor first."
+            payload = {
+                "kind": "hijri_pair", "day": current["day"], "month": current["month"],
+                "year": current["year"], "gregorian": gregorian,
+                "reason": "Administrator Gregorian correction",
+            }
+            return self._pending(
+                chat, payload,
+                f"This changes the Gregorian anchor to {gregorian} "
+                f"while retaining {current['day']} {current['month']} {current['year']} AH.",
+                chat,
+            )
+
+        if cmd == "/admin_confirmmonth":
+            args = raw.split(maxsplit=1)[1].strip() if " " in raw else ""
+            parts = args.rsplit(" ", 1)
+            if len(parts) != 2 or not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", parts[1]):
+                return "Use: /admin_confirmmonth Rajab 1448 2026-12-07"
+            gregorian = parts[1]
+            match = re.search(r"(.+?)\s+(\d{4})$", parts[0])
+            if not match:
+                return "Use: /admin_confirmmonth Rajab 1448 2026-12-07"
+            month = self.calendar.find_month(match.group(1).strip())
+            year = int(match.group(2))
+            payload = {
+                "kind": "confirmed_month", "month": month,
+                "year": year, "gregorian": gregorian,
+                "reason": "Administrator month confirmation",
+            }
+            return self._pending(
+                chat, payload,
+                f"Confirm official month start:\n1 {month} {year} AH / {gregorian}",
+                chat,
+            )
+
+        return None
+
+    def tick(self, scheduler_only=False):
+        if not scheduler_only:
+            self.handle_commands()
+        self.reminders()
+        self.worship_reminders()
+        self.daily_broadcasts()
+        current = self.calendar.current()
+        if not current or not current["valid"]:
+            row = self.db.initialization_status()
+            if row:
+                next_retry = row["next_retry_at"]
+                due = True
+                if next_retry:
+                    due = datetime.now(LAGOS) >= datetime.fromisoformat(next_retry)
+                if row["status"] not in {"CONFIRMED", "CANCELLED", "FAILED_RETRY_LIMIT"} and (due or row["attempt_number"] == 0):
+                    self.run_calendar_initialization()
+            else:
+                self.run_calendar_initialization()
+        now = datetime.now(LAGOS)
+        if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or self.db.get_state("monitoring") == "1":
+            self.check_declarations()

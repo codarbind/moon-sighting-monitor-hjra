@@ -32,12 +32,14 @@ def load_simple_env(path: Path) -> None:
 
 def validate_config(args):
     provider = os.getenv("DATABASE_PROVIDER", "local").strip().lower()
-    if provider != "cloudsync" and os.getenv("APP_ENV", "development").lower() == "production":
-        raise RuntimeError("Production requires DATABASE_PROVIDER=cloudsync")
+    if provider == "local" and os.getenv("APP_ENV", "development").lower() == "production":
+        raise RuntimeError("Production requires DATABASE_PROVIDER=postgres or cloudsync")
     if provider == "cloudsync":
         for name in ("CLOUDSYNC_DATABASE_ID", "CLOUDSYNC_API_KEY", "CLOUDSYNC_EXTENSION_PATH"):
             if not os.getenv(name):
                 raise RuntimeError(f"{name} is required")
+    if provider in {"postgres", "postgresql"} and not os.getenv("DATABASE_URL"):
+        raise RuntimeError("DATABASE_URL is required for DATABASE_PROVIDER=postgres")
     if not args.once and not args.set_anchor and not os.getenv("TELEGRAM_BOT_TOKEN"):
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
 
@@ -45,6 +47,9 @@ def validate_config(args):
 def run_scheduler(service, stop_event):
     while not stop_event.wait(max(5, int(os.getenv("SCHEDULER_TICK_SECONDS", "30")))):
         service.reminders()
+        service.worship_reminders()
+        service.daily_broadcasts()
+        service.run_calendar_initialization()
         now = datetime.now()
         if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or service.db.get_state("monitoring") == "1":
             service.check_declarations()
@@ -67,6 +72,29 @@ def main() -> int:
     validate_config(args)
     db = create_database()
     service = MonitorService(db=db)
+    if service.telegram.token:
+        service.telegram.set_my_commands([
+            ("date", "Today's Hijri and Gregorian date"),
+            ("hijri", "Today's Islamic date"),
+            ("today", "Today's date"),
+            ("subscribe", "Receive moon-sighting announcements"),
+            ("unsubscribe", "Stop moon-sighting announcements"),
+            ("daily_on", "Enable daily Hijri updates"),
+            ("daily_off", "Disable daily Hijri updates"),
+            ("reminders_on", "Enable fasting reminders"),
+            ("reminders_off", "Disable fasting reminders"),
+            ("worship_on", "Enable all worship reminders"),
+            ("worship_off", "Disable all worship reminders"),
+            ("fasting_on", "Enable Monday/Thursday fast reminders"),
+            ("fasting_off", "Disable Monday/Thursday fast reminders"),
+            ("prayer_on", "Enable daily prayer reminders"),
+            ("prayer_off", "Disable daily prayer reminders"),
+            ("duha_tahajjud_on", "Enable Duha and Tahajjud reminders"),
+            ("duha_tahajjud_off", "Disable Duha and Tahajjud reminders"),
+            ("timezone", "Set timezone: /timezone Africa/Lagos"),
+            ("settings", "Manage notification preferences"),
+            ("help", "View command help"),
+        ])
 
     if args.set_anchor:
         service.calendar.set_anchor(*args.set_anchor)

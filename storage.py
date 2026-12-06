@@ -23,37 +23,134 @@ class Database:
         with self.lock:
             self.conn.executescript("""
                 CREATE TABLE IF NOT EXISTS schema_migrations(
-                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS state(
-                    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS users(
-                    chat_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+                    chat_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL DEFAULT 0,
                     announcements INTEGER NOT NULL DEFAULT 0,
                     reminders INTEGER NOT NULL DEFAULT 0,
                     reminder_days TEXT NOT NULL DEFAULT '13,14',
+                    daily_hijri INTEGER NOT NULL DEFAULT 0,
+                    fasting_reminders INTEGER NOT NULL DEFAULT 0,
+                    worship_reminders INTEGER NOT NULL DEFAULT 0,
+                    sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,
+                    prayer_reminders INTEGER NOT NULL DEFAULT 0,
+                    duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
                     timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
-                    registered_at TEXT NOT NULL);
+                    language TEXT NOT NULL DEFAULT 'en',
+                    registered_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS posts(
-                    post_id TEXT PRIMARY KEY, url TEXT, text TEXT NOT NULL,
-                    published_at TEXT, score INTEGER NOT NULL, matched TEXT NOT NULL,
-                    seen_at TEXT NOT NULL);
+                    post_id TEXT PRIMARY KEY, url TEXT, text TEXT NOT NULL DEFAULT '',
+                    published_at TEXT, score INTEGER NOT NULL DEFAULT 0,
+                    matched TEXT NOT NULL DEFAULT '', seen_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS declarations(
-                    id INTEGER PRIMARY KEY, post_id TEXT UNIQUE NOT NULL,
-                    month TEXT NOT NULL, first_day TEXT, verification TEXT NOT NULL,
-                    created_at TEXT NOT NULL);
+                    id INTEGER PRIMARY KEY, post_id TEXT UNIQUE NOT NULL DEFAULT '',
+                    month TEXT NOT NULL DEFAULT '', first_day TEXT,
+                    verification TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS deliveries(
-                    kind TEXT NOT NULL, event_key TEXT NOT NULL, chat_id INTEGER NOT NULL,
-                    sent_at TEXT NOT NULL, PRIMARY KEY(kind, event_key, chat_id));
+                    kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
+                    chat_id INTEGER NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(kind, event_key, chat_id));
                 CREATE TABLE IF NOT EXISTS processed_updates(
-                    update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL);
+                    update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS activity(
-                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL,
-                    level TEXT NOT NULL, message TEXT NOT NULL);
+                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS calendar_audit(
+                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
+                    administrator_id INTEGER, previous_pair TEXT,
+                    new_pair TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+                    source TEXT, declaration_link TEXT);
+                CREATE TABLE IF NOT EXISTS calendar_initializations(
+                    initialization_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'NOT_STARTED',
+                    started_at TEXT,
+                    last_attempt_at TEXT,
+                    attempt_number INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 10,
+                    next_retry_at TEXT,
+                    last_rss_fetch_status TEXT,
+                    last_http_status INTEGER,
+                    last_candidate_post_id TEXT,
+                    last_candidate_score INTEGER,
+                    llm_verification_status TEXT,
+                    verification_confidence REAL,
+                    verification_response TEXT,
+                    failure_reason TEXT,
+                    final_calendar_anchor TEXT,
+                    administrator_review_status TEXT,
+                    completion_at TEXT,
+                    updated_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS workflow_events(
+                    id INTEGER PRIMARY KEY,
+                    created_at TEXT NOT NULL DEFAULT '',
+                    initialization_id TEXT,
+                    level TEXT NOT NULL DEFAULT '',
+                    component TEXT NOT NULL DEFAULT '',
+                    event_type TEXT NOT NULL DEFAULT '',
+                    telegram_update_id INTEGER,
+                    candidate_post_id TEXT,
+                    attempt_number INTEGER,
+                    result TEXT,
+                    error_code TEXT,
+                    duration_ms INTEGER,
+                    message TEXT);
                 CREATE INDEX IF NOT EXISTS idx_users_announcements ON users(announcements);
                 CREATE INDEX IF NOT EXISTS idx_users_reminders ON users(reminders);
             """)
             self.conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(1,?)",
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?) ON CONFLICT(version) DO NOTHING",
+                (self.now(),))
+            user_columns = {
+                row["name"] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            migrations = {
+                "daily_hijri": "INTEGER NOT NULL DEFAULT 0",
+                "fasting_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "worship_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "sunnah_fasting_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "prayer_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "duha_tahajjud_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "language": "TEXT NOT NULL DEFAULT 'en'",
+                "username": "TEXT",
+                "first_name": "TEXT",
+                "last_name": "TEXT",
+                "display_name": "TEXT",
+                "language_code": "TEXT",
+                "is_bot": "INTEGER NOT NULL DEFAULT 0",
+                "private_chat_id": "INTEGER",
+                "first_interaction_at": "TEXT",
+                "last_interaction_at": "TEXT",
+                "last_interaction_type": "TEXT",
+                "last_command": "TEXT",
+                "last_known_chat_type": "TEXT",
+                "account_status": "TEXT NOT NULL DEFAULT 'active'",
+                "timezone": "TEXT NOT NULL DEFAULT 'Africa/Lagos'",
+                "moon_sighting_subscription": "INTEGER NOT NULL DEFAULT 0",
+                "privacy_notice_accepted": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for column, definition in migrations.items():
+                if column not in user_columns:
+                    self.conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+            post_columns = {
+                row["name"] for row in self.conn.execute("PRAGMA table_info(posts)").fetchall()
+            }
+            post_migrations = {
+                "title": "TEXT",
+                "description": "TEXT",
+                "raw_response": "TEXT",
+                "source_account": "TEXT",
+            }
+            for column, definition in post_migrations.items():
+                if column not in post_columns:
+                    self.conn.execute(f"ALTER TABLE posts ADD COLUMN {column} {definition}")
+            self.conn.execute(
+                "UPDATE users SET fasting_reminders=reminders "
+                "WHERE fasting_reminders=0 AND reminders=1")
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(2,?) ON CONFLICT(version) DO NOTHING",
                 (self.now(),))
             self.conn.commit()
 
@@ -70,25 +167,104 @@ class Database:
     def get_state(self, k):
         with self.lock:
             row = self.conn.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
-            return row[0] if row else None
+            return row["value"] if row else None
 
     def log(self, level, message):
         with self.lock, self.conn:
             self.conn.execute("INSERT INTO activity(created_at,level,message) VALUES(?,?,?)",
                               (self.now(), level, message[:2000]))
 
-    def upsert_user(self, chat_id, user_id):
+    def upsert_user(self, chat_id, user_id, profile=None):
+        profile = profile or {}
+        now = self.now()
+        display_name = profile.get("display_name")
+        if not display_name:
+            display_name = " ".join(part for part in (
+                profile.get("first_name"), profile.get("last_name")) if part) or profile.get("username")
         with self.lock, self.conn:
+            existing = self.conn.execute(
+                "SELECT * FROM users WHERE user_id=? OR chat_id=?", (user_id, chat_id)).fetchone()
+            if existing:
+                values = {
+                    "chat_id": chat_id,
+                    "username": profile.get("username", existing["username"]),
+                    "first_name": profile.get("first_name", existing["first_name"]),
+                    "last_name": profile.get("last_name", existing["last_name"]),
+                    "display_name": display_name or existing["display_name"],
+                    "language_code": profile.get("language_code", existing["language_code"]),
+                    "is_bot": 1 if profile.get("is_bot", False) else existing["is_bot"],
+                    "private_chat_id": chat_id if profile.get("chat_type") == "private" else existing["private_chat_id"],
+                    "last_interaction_at": now,
+                    "last_interaction_type": profile.get("interaction_type", existing["last_interaction_type"]),
+                    "last_command": profile.get("last_command", existing["last_command"]),
+                    "last_known_chat_type": profile.get("chat_type", existing["last_known_chat_type"]),
+                    "account_status": "active",
+                }
+                self.conn.execute(
+                    """UPDATE users SET chat_id=?, username=?, first_name=?, last_name=?,
+                    display_name=?, language_code=?, is_bot=?, private_chat_id=?,
+                    last_interaction_at=?, last_interaction_type=?, last_command=?,
+                    last_known_chat_type=?, account_status=? WHERE chat_id=?""",
+                    (values["chat_id"], values["username"], values["first_name"],
+                     values["last_name"], values["display_name"], values["language_code"],
+                     values["is_bot"], values["private_chat_id"], values["last_interaction_at"],
+                     values["last_interaction_type"], values["last_command"],
+                     values["last_known_chat_type"], values["account_status"], existing["chat_id"]))
+                return
             self.conn.execute(
-                "INSERT INTO users(chat_id,user_id,registered_at) VALUES(?,?,?) "
-                "ON CONFLICT(chat_id) DO UPDATE SET user_id=excluded.user_id",
-                (chat_id, user_id, self.now()))
+                """INSERT INTO users(chat_id,user_id,username,first_name,last_name,display_name,
+                language_code,is_bot,private_chat_id,registered_at,first_interaction_at,
+                last_interaction_at,last_interaction_type,last_command,last_known_chat_type,
+                account_status,timezone)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (chat_id, user_id, profile.get("username"), profile.get("first_name"),
+                 profile.get("last_name"), display_name, profile.get("language_code"),
+                 1 if profile.get("is_bot") else 0,
+                 chat_id if profile.get("chat_type") == "private" else None,
+                 now, now, now, profile.get("interaction_type"),
+                 profile.get("last_command"), profile.get("chat_type"), "active",
+                 profile.get("timezone", os.getenv("TIMEZONE", "Africa/Lagos"))))
+
+    def register_telegram_update(self, update):
+        callback = update.get("callback_query")
+        message = callback.get("message") if callback else update.get("message")
+        source = callback.get("from") if callback else (message or {}).get("from")
+        chat = (message or {}).get("chat") or {}
+        if not source or not source.get("id"):
+            return None
+        text = (message or {}).get("text") or ""
+        command = text.strip().split()[0].split("@")[0].lower() if text.strip().startswith("/") else None
+        profile = {
+            "username": source.get("username"),
+            "first_name": source.get("first_name"),
+            "last_name": source.get("last_name"),
+            "language_code": source.get("language_code"),
+            "is_bot": source.get("is_bot", False),
+            "chat_type": chat.get("type"),
+            "interaction_type": "callback" if callback else ("message"),
+            "last_command": command if command else (callback.get("data") if callback else None),
+        }
+        chat_id = chat.get("id")
+        if chat_id is not None:
+            self.upsert_user(chat_id, source["id"], profile)
+        return source["id"]
 
     def set_user(self, chat_id, field, value):
-        if field not in {"announcements", "reminders", "reminder_days"}:
+        if field not in {
+            "announcements", "reminders", "reminder_days", "daily_hijri",
+            "fasting_reminders", "timezone", "language", "moon_sighting_subscription",
+            "privacy_notice_accepted", "worship_reminders", "sunnah_fasting_reminders",
+            "prayer_reminders", "duha_tahajjud_reminders",
+        }:
             raise ValueError("invalid preference")
         with self.lock, self.conn:
             self.conn.execute(f"UPDATE users SET {field}=? WHERE chat_id=?", (value, chat_id))
+            if field == "fasting_reminders":
+                self.conn.execute(
+                    "UPDATE users SET reminders=? WHERE chat_id=?", (value, chat_id))
+            elif field == "reminders":
+                self.conn.execute(
+                    "UPDATE users SET fasting_reminders=? WHERE chat_id=?", (value, chat_id))
 
     def user(self, chat_id):
         with self.lock:
@@ -96,21 +272,138 @@ class Database:
 
     def subscribers(self, kind):
         with self.lock:
-            column = "announcements" if kind == "announcement" else "reminders"
+            columns = {
+                "announcement": "announcements",
+                "announcement_alert": "announcements",
+                "reminder": "fasting_reminders",
+                "daily": "daily_hijri",
+                "worship": "worship_reminders",
+            }
+            column = columns.get(kind)
+            if not column:
+                raise ValueError("invalid subscriber kind")
             return self.conn.execute(f"SELECT * FROM users WHERE {column}=1").fetchall()
 
     def counts(self):
         with self.lock:
             return dict(self.conn.execute(
                 "SELECT COALESCE(sum(announcements),0) announcements,"
-                "COALESCE(sum(reminders),0) reminders,count(*) users FROM users").fetchone())
+                "COALESCE(sum(fasting_reminders),0) fasting_reminders,"
+                "COALESCE(sum(reminders),0) reminders,"
+                "COALESCE(sum(daily_hijri),0) daily_hijri,"
+                "count(*) users FROM users").fetchone())
+
+    def search_users(self, query="", limit=20):
+        query = str(query).strip()
+        with self.lock:
+            if query:
+                if query.isdigit():
+                    return self.conn.execute(
+                        "SELECT * FROM users WHERE user_id=? OR chat_id=? OR username=? "
+                        "ORDER BY last_interaction_at DESC LIMIT ?",
+                        (int(query), int(query), query, max(1, int(limit)))).fetchall()
+                needle = f"%{query}%"
+                return self.conn.execute(
+                    "SELECT * FROM users WHERE username LIKE ? OR display_name LIKE ? "
+                    "OR first_name LIKE ? OR last_name LIKE ? "
+                    "ORDER BY last_interaction_at DESC LIMIT ?",
+                    (needle, needle, needle, needle, max(1, int(limit)))).fetchall()
+            return self.conn.execute(
+                "SELECT * FROM users ORDER BY last_interaction_at DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+
+    def log_event(self, level="INFO", component="service", event_type="event",
+                  initialization_id=None, telegram_update_id=None, candidate_post_id=None,
+                  attempt_number=None, result=None, error_code=None, duration_ms=None,
+                  message=""):
+        with self.lock, self.conn:
+            self.conn.execute(
+                """INSERT INTO workflow_events(created_at,initialization_id,level,component,event_type,
+                telegram_update_id,candidate_post_id,attempt_number,result,error_code,duration_ms,message)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (self.now(), initialization_id, level, component, event_type,
+                 telegram_update_id, candidate_post_id, attempt_number, result,
+                 error_code, duration_ms, str(message)[:2000]))
+            if event_type in {"calendar_initialization", "rss_fetch", "llm_verification",
+                              "admin_confirm", "retry_exhausted", "restart_recovery"}:
+                self.conn.execute(
+                    "INSERT INTO activity(created_at,level,message) VALUES(?,?,?)",
+                    (self.now(), level, f"[{component}/{event_type}] {str(message)[:1800]}"))
+
+    def recent_events(self, limit=20):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM workflow_events ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+
+    def add_calendar_audit(self, administrator_id, previous_pair, new_pair,
+                           reason="Administrator correction", source=None,
+                           declaration_link=None):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO calendar_audit(created_at,administrator_id,previous_pair,"
+                "new_pair,reason,source,declaration_link) VALUES(?,?,?,?,?,?,?)",
+                (self.now(), administrator_id, previous_pair, new_pair,
+                 reason, source, declaration_link))
+
+    def calendar_history(self, limit=10):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM calendar_audit ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+
+    def active_initialization(self):
+        with self.lock:
+            return self.conn.execute(
+                """SELECT * FROM calendar_initializations
+                WHERE status NOT IN ('CONFIRMED','CANCELLED','FAILED_RETRY_LIMIT')
+                ORDER BY updated_at DESC LIMIT 1""").fetchone()
+
+    def initialization_status(self):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM calendar_initializations ORDER BY updated_at DESC LIMIT 1").fetchone()
+
+    def create_initialization(self, initialization_id, max_attempts):
+        now = self.now()
+        with self.lock, self.conn:
+            self.conn.execute(
+                """INSERT INTO calendar_initializations
+                (initialization_id,status,started_at,attempt_number,max_attempts,updated_at)
+                VALUES(?,?,?,?,?,?)""",
+                (initialization_id, "RUNNING", now, 0, max_attempts, now))
+
+    def update_initialization(self, initialization_id, **values):
+        allowed = {
+            "status", "started_at", "last_attempt_at", "attempt_number", "max_attempts",
+            "next_retry_at", "last_rss_fetch_status", "last_http_status",
+            "last_candidate_post_id", "last_candidate_score", "llm_verification_status",
+            "verification_confidence", "verification_response", "failure_reason",
+            "final_calendar_anchor", "administrator_review_status", "completion_at",
+        }
+        fields = {key: value for key, value in values.items() if key in allowed}
+        if not fields:
+            return
+        fields["updated_at"] = self.now()
+        assignments = ", ".join(f"{key}=?" for key in fields)
+        params = list(fields.values()) + [initialization_id]
+        with self.lock, self.conn:
+            self.conn.execute(
+                f"UPDATE calendar_initializations SET {assignments} WHERE initialization_id=?",
+                params)
 
     def save_post(self, post, score):
         with self.lock, self.conn:
             row = self.conn.execute(
-                "INSERT OR IGNORE INTO posts VALUES(?,?,?,?,?,?,?)",
+                """INSERT INTO posts
+                (post_id,url,text,published_at,score,matched,seen_at)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(post_id) DO NOTHING""",
                 (str(post.get("id")), post.get("link"), post.get("text", ""),
                  post.get("pubDate"), score["score"], ",".join(score["matched_keywords"]), self.now()))
+            self.conn.execute(
+                "UPDATE posts SET title=?,description=?,raw_response=?,source_account=? WHERE post_id=?",
+                (post.get("title"), post.get("description"), post.get("raw"),
+                 post.get("source_account"), str(post.get("id"))))
             return row.rowcount == 1
 
     def declaration_exists(self, post_id):
@@ -121,8 +414,8 @@ class Database:
         import json
         with self.lock, self.conn:
             self.conn.execute(
-                "INSERT OR IGNORE INTO declarations(post_id,month,first_day,verification,created_at)"
-                " VALUES(?,?,?,?,?)",
+                "INSERT INTO declarations(post_id,month,first_day,verification,created_at)"
+                " VALUES(?,?,?,?,?) ON CONFLICT(post_id) DO NOTHING",
                 (str(post_id), month, first_day, json.dumps(verification), self.now()))
 
     def claim_delivery(self, kind, event, chat_id):
@@ -163,6 +456,9 @@ def create_database():
     if provider == "cloudsync":
         from cloudsync_database import CloudSyncDatabase
         return CloudSyncDatabase()
+    if provider in {"postgres", "postgresql"}:
+        from postgres_database import PostgresDatabase
+        return PostgresDatabase(os.getenv("DATABASE_URL", "").strip())
     if provider != "local":
         raise RuntimeError("Unsupported DATABASE_PROVIDER")
     if app_env == "production":

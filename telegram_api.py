@@ -42,9 +42,17 @@ class Telegram:
             return body["result"]
         raise RuntimeError(f"Telegram {method} failed")
 
-    def send(self, chat, text):
-        return self._call("sendMessage", {
-            "chat_id": chat, "text": text, "disable_web_page_preview": True})
+    def send(self, chat, text, reply_markup=None):
+        data = {"chat_id": chat, "text": text, "disable_web_page_preview": True}
+        if reply_markup is not None:
+            data["reply_markup"] = reply_markup
+        return self._call("sendMessage", data)
+
+    def set_my_commands(self, commands):
+        return self._call("setMyCommands", {"commands": [
+            {"command": command, "description": description}
+            for command, description in commands
+        ]})
 
     def set_webhook(self, url, secret, max_connections=40):
         return self._call("setWebhook", {

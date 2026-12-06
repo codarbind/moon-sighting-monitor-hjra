@@ -12,11 +12,34 @@ An always-running, standard-library Python service that checks the configured of
 
 4. Start it: `py main.py`. For a safe one-cycle run use `py main.py --once`; `py main.py --check-now` forces an RSS fetch.
 
+## Automatic calendar initialization
+
+When no confirmed Hijri anchor exists, the bot automatically creates a persistent initialization workflow. It fetches the configured authoritative RSS feed, scores candidate declarations, and uses OpenRouter for semantic verification only. The workflow uses `CALENDAR_INIT_MAX_RETRIES` as its total attempt count (one initial fetch plus up to nine additional fetches at the default limit of 10) and stops safely in `FAILED_RETRY_LIMIT` or `NEEDS_ADMIN_REVIEW`.
+
+Before confirmation, `/date` and `/hijri` report verification-in-progress rather than an invented Hijri date. Administrator commands include `/admin_initcalendar`, `/admin_initstatus`, `/admin_retryinit`, `/admin_cancelinit`, `/admin_confirmcalendar 1448`, `/admin_candidates`, `/admin_users`, `/admin_user`, and `/admin_logs`.
+
 ## Telegram commands
 
 Users: `/start`, `/subscribe`, `/unsubscribe`, `/status`, `/reminders_on`, `/reminders_off`, `/settings`, `/reminders_13`, `/reminders_14`, `/reminders_both`, `/help`.
 
-Administrators only: `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`. Calendar correction is deliberately a local operator command (`--set-anchor`) to prevent an accidental Telegram message from changing the calendar.
+### Worship reminders
+
+Worship reminders are opt-in and use each user's IANA timezone (defaulting to
+`TIMEZONE`, or `Africa/Lagos`). Use `/worship_on` to enable all of them, or
+enable categories independently with `/fasting_on`, `/prayer_on`, and
+`/duha_tahajjud_on`; their matching `_off` commands disable them. Set the local
+timezone with `/timezone Africa/Lagos`.
+
+Prayer/Nawafil reminders are sent at 05:40 (Subh), 13:00 (Zuhr), 15:40 (Asr),
+18:30 (Maghrib), and 19:40 (Isha). Solatul Duha is reminded at 09:00 and 11:00,
+and Tahajjud planning at 16:00. Sunnah fasting preparation is sent at 19:00 on
+Sunday and Wednesday for Monday and Thursday respectively. `WORSHIP_REMINDER_GRACE_SECONDS`
+defaults to 900, allowing a recent missed tick after restart without sending old
+notifications. Each delivery uses a durable per-user, local-date key, preventing duplicates.
+Message copy can be overridden with `WORSHIP_REMINDER_<ID>_MESSAGE` (for example
+`WORSHIP_REMINDER_SUBH_MESSAGE`); see `worship_reminders.py` for IDs and defaults.
+
+Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
 
 It starts checking after 22:00 Africa/Lagos on Hijri days 29 and 30, and continues when admin monitoring is enabled. White Days reminders run on anchor-derived Hijri days 13 and 14. SQLite delivery keys prevent duplicates after restarts.
 
@@ -40,21 +63,53 @@ exposes `/health` and `/telegram/webhook`, and also runs the scheduler in-proces
 
 ### CloudSync
 
-`DATABASE_PROVIDER=cloudsync` requires the officially supplied CloudSync SQLite extension:
+`DATABASE_PROVIDER=cloudsync` uses a durable local SQLite replica and synchronizes
+it to a CloudSync managed database. It requires the officially supplied CloudSync
+SQLite extension:
 
 1. Obtain `CLOUDSYNC_DATABASE_ID`, `CLOUDSYNC_API_KEY`, and the supported SQLite extension
    module from CloudSync.
 2. Set `CLOUDSYNC_EXTENSION_PATH` to the extension file available to the Render process.
-3. Add all three values to the Render environment; never commit the API key.
-4. The application initializes the extension with
-   `cloudsync_network_init(...)` and `cloudsync_network_set_apikey(...)`, creates/verifies
-   the versioned tables, and fails startup if the remote database is unavailable.
+3. In the CloudSync dashboard's Database Setup, create and deploy the application
+   tables with the same schema as `storage.py`: `state`, `users`, `posts`,
+   `declarations`, `deliveries`, `processed_updates`, `activity`,
+   `calendar_audit`, `calendar_initializations`, and `workflow_events`. The `users`
+   table must also include the additive `worship_reminders`, `sunnah_fasting_reminders`,
+   `prayer_reminders`, and `duha_tahajjud_reminders` integer columns. Enable
+   CloudSync for each table.
+4. Set a writable `DATABASE_PATH` for the local replica (for example
+   `data/monitor.sqlite3`) and add all environment values to Render; never commit
+   the API key. A persistent disk is recommended for the replica, although the
+   cloud database remains the recovery source after a restart.
+5. On startup the application creates the local schema, calls `cloudsync_init(...)`
+   for every application table, configures network authentication, and runs
+   `cloudsync_network_sync()`. Each committed write is synchronized and startup
+   fails if the first remote synchronization cannot complete.
+
+The current schema uses Telegram IDs and local audit integers as keys. Run only
+one writer instance of this service against this database; multiple independent
+writers would require a UUID-key schema migration.
 
 No public Python CloudSync SDK or endpoint could be verified for this database ID, and the
 generic package named `cloudsync` on PyPI is unrelated file synchronization software. Therefore
 the application intentionally does not invent a REST protocol or silently use local SQLite in
 production. A local SQLite database is used only when `APP_ENV` is not `production` and
 `DATABASE_PROVIDER=local`.
+
+### PostgreSQL (recommended)
+
+For a server-hosted bot, PostgreSQL is the recommended production store. It is
+the single durable source of truth and does not require a CloudSync extension,
+local replica, or schema-hash setup. Set these deployment variables:
+
+```text
+DATABASE_PROVIDER=postgres
+DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require
+```
+
+The application creates and migrates its tables at startup. Use the complete
+connection URL from your PostgreSQL provider and keep it secret. The SQLite and
+CloudSync adapters remain available only for existing development deployments.
 
 ### Telegram webhooks
 

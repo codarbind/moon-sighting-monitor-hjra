@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import re
 import urllib.request
+import urllib.error
 import xml.etree.ElementTree as ET
 from html import unescape
+
+
+class RSSFetchError(RuntimeError):
+    pass
 
 
 def _local_name(tag: str) -> str:
@@ -32,10 +37,20 @@ def fetch_recent_tweets(url: str, limit: int = 10) -> list[dict]:
             "Accept": "application/rss+xml, application/xml, text/xml",
         },
     )
-    with urllib.request.urlopen(request, timeout=25) as response:
-        raw = response.read()
-
-    root = ET.fromstring(raw)
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            raw = response.read()
+            http_status = getattr(response, "status", 200)
+    except urllib.error.HTTPError as exc:
+        raise RSSFetchError(f"HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RSSFetchError(str(exc)) from exc
+    if not raw:
+        raise RSSFetchError("empty feed")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise RSSFetchError(f"malformed XML: {exc}") from exc
     results = []
     for item in root.iter():
         if _local_name(item.tag) != "item":
@@ -54,6 +69,9 @@ def fetch_recent_tweets(url: str, limit: int = 10) -> list[dict]:
                 "pubDate": pub_date,
                 "description": description,
                 "text": text,
+                "raw": raw.decode("utf-8", errors="replace")[:10000],
+                "source_account": None,
+                "http_status": http_status,
             })
         if len(results) >= limit:
             break

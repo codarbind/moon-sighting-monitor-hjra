@@ -46,8 +46,21 @@ def score_tweet(tweet: dict, expected_month: dict) -> dict:
             "expected_month_alias": None,
         }
 
-    score = 0
+    score = 20
     matched = ["declare", "first"]
+
+    penalties = []
+    if "?" in text:
+        score -= 20
+        penalties.append("question")
+    for phrase in ("did not", "didn't", "denied", "not sighted", "no sighting",
+                   "prediction", "predicted", "last year", "historical"):
+        if phrase in normalized:
+            score -= 15
+            penalties.append(phrase)
+    if re.search(r"\b(old|repost|archive)\b", normalized):
+        score -= 10
+        penalties.append("old_or_repost")
 
     for name, (weight, pattern) in SUPPORTING_SCORES.items():
         if pattern.search(normalized):
@@ -59,9 +72,16 @@ def score_tweet(tweet: dict, expected_month: dict) -> dict:
         score += 25
         matched.append(f"expected_month:{month_alias}")
 
+    eligible = score >= 15 and not any(
+        penalty in {"question", "did not", "didn't", "denied", "not sighted",
+                    "no sighting", "old_or_repost"}
+        for penalty in penalties
+    )
+
     return {
-        "eligible": True,
+        "eligible": eligible,
         "score": score,
+        "penalties": penalties,
         "status": (
             "VERY_STRONG_CANDIDATE" if score >= 35 else
             "STRONG_CANDIDATE" if score >= 25 else

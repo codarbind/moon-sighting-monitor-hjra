@@ -9,14 +9,10 @@ services:
       - key: APP_ENV
         value: production
       - key: DATABASE_PROVIDER
-        value: cloudsync
+        value: postgres
       - key: PORT
         value: 10000
-      - key: CLOUDSYNC_DATABASE_ID
-        sync: false
-      - key: CLOUDSYNC_API_KEY
-        sync: false
-      - key: CLOUDSYNC_EXTENSION_PATH
+      - key: DATABASE_URL
         sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
