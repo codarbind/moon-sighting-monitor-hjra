@@ -1,0 +1,75 @@
+"""Telegram Bot API client using the standard library."""
+import json
+import time
+import urllib.error
+import urllib.request
+
+
+class Telegram:
+    def __init__(self, token):
+        self.token = token
+
+    def _call(self, method, data=None, timeout=35, retries=3):
+        if not self.token:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        payload = json.dumps(data or {}).encode("utf-8")
+        for attempt in range(retries):
+            request = urllib.request.Request(
+                url, data=payload,
+                headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    try:
+                        retry_body = json.loads(exc.read().decode("utf-8"))
+                        retry_after = int(retry_body.get("parameters", {}).get("retry_after", 1))
+                    except (ValueError, json.JSONDecodeError):
+                        retry_after = 1
+                    if attempt + 1 < retries:
+                        time.sleep(retry_after)
+                        continue
+                raise RuntimeError(f"Telegram {method} failed with HTTP {exc.code}") from exc
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                if attempt + 1 < retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"Telegram {method} failed") from exc
+            if not body.get("ok"):
+                raise RuntimeError(body.get("description", "Telegram rejected request"))
+            return body["result"]
+        raise RuntimeError(f"Telegram {method} failed")
+
+    def send(self, chat, text):
+        return self._call("sendMessage", {
+            "chat_id": chat, "text": text, "disable_web_page_preview": True})
+
+    def set_webhook(self, url, secret, max_connections=40):
+        return self._call("setWebhook", {
+            "url": url,
+            "secret_token": secret,
+            "allowed_updates": ["message", "callback_query"],
+            "max_connections": int(max_connections),
+        })
+
+    def webhook_info(self):
+        return self._call("getWebhookInfo")
+
+    def delete_webhook(self, drop_pending_updates=False):
+        return self._call("deleteWebhook", {
+            "drop_pending_updates": bool(drop_pending_updates)})
+
+    def answer_callback_query(self, callback_query_id, text=None):
+        data = {"callback_query_id": callback_query_id}
+        if text:
+            data["text"] = text
+        return self._call("answerCallbackQuery", data)
+
+    def updates(self, offset):
+        return self._call("getUpdates", {
+            "offset": offset,
+            "timeout": 25,
+            "allowed_updates": ["message", "callback_query"],
+        }) or []

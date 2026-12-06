@@ -1,0 +1,16 @@
+[Unit]
+Description=Nigerian Moon Sighting Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/moon-sighting-monitor
+ExecStart=/usr/bin/python3 /opt/moon-sighting-monitor/main.py
+Restart=always
+RestartSec=10
+EnvironmentFile=/opt/moon-sighting-monitor/.env
+User=moonmonitor
+
+[Install]
+WantedBy=multi-user.target

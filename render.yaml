@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: moon-sighting-monitor
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_PROVIDER
+        value: cloudsync
+      - key: PORT
+        value: 10000
+      - key: CLOUDSYNC_DATABASE_ID
+        sync: false
+      - key: CLOUDSYNC_API_KEY
+        sync: false
+      - key: CLOUDSYNC_EXTENSION_PATH
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_URL
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: TELEGRAM_ADMIN_IDS
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
