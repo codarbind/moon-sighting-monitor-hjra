@@ -23,6 +23,19 @@ from worship_reminders import due_reminders
 LAGOS = ZoneInfo("Africa/Lagos")
 LOG = logging.getLogger(__name__)
 
+SETTING_LABELS = (
+    ("Daily Hijri Date", "daily_hijri"),
+    ("Moon-Sighting Alerts", "announcements"),
+    ("White Days Fasting", "fasting_reminders"),
+    ("Worship Reminders", "worship_reminders"),
+    ("Sunnah Fasting (Mon/Thu)", "sunnah_fasting_reminders"),
+    ("Prayer & Nawafil", "prayer_reminders"),
+    ("Duha & Tahajjud", "duha_tahajjud_reminders"),
+    ("Khaf Thursday", "khaf_thursday_reminders"),
+    ("Khaf Friday", "khaf_friday_reminders"),
+)
+SETTING_NAMES = {field: label for label, field in SETTING_LABELS}
+
 
 class MonitorService:
     def __init__(self, path: Path | None = None, db=None):
@@ -49,6 +62,117 @@ class MonitorService:
                               message=f"{kind}:{event} chat={chat}: {exc}")
             LOG.warning("Telegram delivery: %s", exc)
             return False
+
+    def _settings_keyboard(self, chat):
+        user = self.db.user(chat)
+        if not user:
+            return None
+        rows = []
+        for label, field in SETTING_LABELS:
+            enabled = bool(user[field])
+            rows.append([{
+                "text": f"{label}: Turn {'Off' if enabled else 'On'}",
+                "callback_data": f"toggle:{field}:{0 if enabled else 1}",
+            }])
+        selected_days = set(user["reminder_days"].split(","))
+        for day in ("13", "14"):
+            enabled = day in selected_days
+            rows.append([{
+                "text": f"{day}th Reminder: Turn {'Off' if enabled else 'On'}",
+                "callback_data": f"toggle:reminder_day_{day}:{0 if enabled else 1}",
+            }])
+        return {"inline_keyboard": rows}
+
+    def _reply_markup(self, chat, source):
+        source = (source or "").strip().lower()
+        command = source.split(maxsplit=1)[0] if source else ""
+        if command in {"/settings", "/status"}:
+            return self._settings_keyboard(chat)
+
+        direct_fields = {
+            "/subscribe": "announcements",
+            "/unsubscribe": "announcements",
+            "/daily_on": "daily_hijri",
+            "/daily_off": "daily_hijri",
+            "/reminders_on": "fasting_reminders",
+            "/reminders_off": "fasting_reminders",
+            "/worship_on": "worship_reminders",
+            "/worship_off": "worship_reminders",
+            "/fasting_on": "sunnah_fasting_reminders",
+            "/fasting_off": "sunnah_fasting_reminders",
+            "/prayer_on": "prayer_reminders",
+            "/prayer_off": "prayer_reminders",
+            "/duha_tahajjud_on": "duha_tahajjud_reminders",
+            "/duha_tahajjud_off": "duha_tahajjud_reminders",
+        }
+        field = direct_fields.get(command)
+        if source.startswith("toggle:"):
+            parts = source.split(":")
+            if len(parts) == 3:
+                field = parts[1]
+        if not field:
+            return self._settings_keyboard(chat) if source.startswith("/reminders_") else None
+        if field not in SETTING_NAMES and field not in {
+            "reminder_day_13", "reminder_day_14",
+        }:
+            return None
+        user = self.db.user(chat)
+        if not user:
+            return None
+        if field.startswith("reminder_day_"):
+            enabled = field.rsplit("_", 1)[1] in user["reminder_days"].split(",")
+        else:
+            enabled = bool(user[field])
+        if field.startswith("reminder_day_"):
+            label = f"{field.rsplit('_', 1)[1]}th Reminder"
+        else:
+            label = SETTING_NAMES[field]
+        return {"inline_keyboard": [[{
+            "text": f"Turn {'Off' if enabled else 'On'} {label}",
+            "callback_data": f"toggle:{field}:{0 if enabled else 1}",
+        }]]}
+
+    def _toggle_preference(self, chat, field, enabled):
+        try:
+            enabled = int(enabled)
+        except (TypeError, ValueError):
+            return "That setting shortcut is invalid."
+        if enabled not in (0, 1):
+            return "That setting shortcut is invalid."
+        if not self.db.user(chat):
+            self.db.upsert_user(chat, chat)
+        if field.startswith("reminder_day_"):
+            day = field.rsplit("_", 1)[1]
+            if day not in {"13", "14"}:
+                return "That reminder shortcut is invalid."
+            selected = set(self.db.user(chat)["reminder_days"].split(","))
+            if enabled:
+                selected.add(day)
+            else:
+                selected.discard(day)
+            value = ",".join(day_value for day_value in ("13", "14") if day_value in selected)
+            self.db.set_user(chat, "reminder_days", value)
+            label = f"{day}th White Days reminder"
+        else:
+            if field not in SETTING_NAMES:
+                return "That setting shortcut is invalid."
+            self.db.set_user(chat, field, enabled)
+            label = SETTING_NAMES[field]
+            if enabled and field in {
+                "sunnah_fasting_reminders", "prayer_reminders",
+                "duha_tahajjud_reminders", "khaf_thursday_reminders",
+                "khaf_friday_reminders",
+            }:
+                self.db.set_user(chat, "worship_reminders", 1)
+            if enabled and field == "worship_reminders":
+                for child in (
+                    "sunnah_fasting_reminders", "prayer_reminders",
+                    "duha_tahajjud_reminders", "khaf_thursday_reminders",
+                    "khaf_friday_reminders",
+                ):
+                    self.db.set_user(chat, child, 1)
+        state = "on" if enabled else "off"
+        return f"{label} has been turned {state}."
 
     def _ensure_calendar_initialization(self):
         current = self.calendar.current()
@@ -486,6 +610,8 @@ class MonitorService:
                     "fasting": "sunnah_fasting_reminders",
                     "prayer": "prayer_reminders",
                     "special": "duha_tahajjud_reminders",
+                    "khaf_thursday": "khaf_thursday_reminders",
+                    "khaf_friday": "khaf_friday_reminders",
                 }[category]
                 if not user[enabled]:
                     continue
@@ -522,6 +648,27 @@ class MonitorService:
             return
         for update in updates:
             self.db.set_state("telegram_offset", str(update["update_id"] + 1))
+            callback = update.get("callback_query")
+            if callback:
+                message = callback.get("message") or {}
+                chat = message.get("chat", {}).get("id")
+                uid = (callback.get("from") or {}).get("id")
+                if chat and uid:
+                    self.db.register_telegram_update(update)
+                    response = self.command(
+                        chat, callback.get("data", ""), str(uid) in self.admins)
+                    if response:
+                        try:
+                            self.telegram.send(
+                                chat, response,
+                                self._reply_markup(chat, callback.get("data", "")))
+                        except Exception as exc:
+                            self.db.log("ERROR", str(exc))
+                try:
+                    self.telegram.answer_callback_query(callback["id"])
+                except Exception as exc:
+                    self.db.log("ERROR", str(exc))
+                continue
             message = update.get("message", {})
             chat = message.get("chat", {}).get("id")
             uid = message.get("from", {}).get("id")
@@ -532,7 +679,7 @@ class MonitorService:
             response = self.command(chat, text, str(uid) in self.admins)
             if response:
                 try:
-                    self.telegram.send(chat, response)
+                    self.telegram.send(chat, response, self._reply_markup(chat, text))
                 except Exception as exc:
                     self.db.log("ERROR", str(exc))
 
@@ -558,7 +705,7 @@ class MonitorService:
                 response = self.command(chat, data, str(uid) in self.admins)
                 if response:
                     try:
-                        self.telegram.send(chat, response)
+                        self.telegram.send(chat, response, self._reply_markup(chat, data))
                     except Exception as exc:
                         self.db.log("ERROR", str(exc))
             try:
@@ -577,7 +724,7 @@ class MonitorService:
         response = self.command(chat, text, str(uid) in self.admins)
         if response:
             try:
-                self.telegram.send(chat, response)
+                self.telegram.send(chat, response, self._reply_markup(chat, text))
             except Exception as exc:
                 self.db.log("ERROR", str(exc))
         return True
@@ -653,6 +800,11 @@ class MonitorService:
 
     def command(self, chat, text, admin):
         raw = (text or "").strip()
+        if raw.startswith("toggle:"):
+            parts = raw.split(":")
+            if len(parts) != 3:
+                return "That setting shortcut is invalid."
+            return self._toggle_preference(chat, parts[1], parts[2])
         cmd = raw.split()[0].split("@")[0].lower()
 
         if cmd == "/start":
@@ -721,30 +873,33 @@ class MonitorService:
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
             self.db.set_user(chat, "announcements", 1)
-            return "Moon-sighting announcements enabled."
+            return "Moon-sighting announcements have been turned on."
         if cmd == "/unsubscribe":
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
             self.db.set_user(chat, "announcements", 0)
-            return "Moon-sighting announcements disabled."
+            return "Moon-sighting announcements have been turned off."
         if cmd == "/daily_on":
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
             self.db.set_user(chat, "daily_hijri", 1)
-            return "Daily Hijri date updates enabled."
+            return "Daily Hijri date updates have been turned on."
         if cmd == "/daily_off":
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
             self.db.set_user(chat, "daily_hijri", 0)
-            return "Daily Hijri date updates disabled."
+            return "Daily Hijri date updates have been turned off."
         if cmd in {"/reminders_on", "/reminders_off"}:
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
             enabled = 1 if cmd == "/reminders_on" else 0
             self.db.set_user(chat, "fasting_reminders", enabled)
             self.db.set_user(chat, "reminders", enabled)
-            return "White Days fasting reminders enabled." if enabled else "White Days fasting reminders disabled."
+            return ("White Days fasting reminders have been turned on." if enabled
+                    else "White Days fasting reminders have been turned off.")
         if cmd in {"/reminders_13", "/reminders_14", "/reminders_both"}:
+            if not self.db.user(chat):
+                self.db.upsert_user(chat, chat)
             value = {"/reminders_13": "13", "/reminders_14": "14", "/reminders_both": "13,14"}[cmd]
             self.db.set_user(chat, "reminder_days", value)
             return "Reminder preference saved."
@@ -755,11 +910,14 @@ class MonitorService:
             self.db.set_user(chat, "worship_reminders", enabled)
             if enabled:
                 for field in ("sunnah_fasting_reminders", "prayer_reminders",
-                              "duha_tahajjud_reminders"):
+                              "duha_tahajjud_reminders", "khaf_thursday_reminders",
+                              "khaf_friday_reminders"):
                     self.db.set_user(chat, field, 1)
-            return ("Worship reminders enabled: prayer, Duha/Tahajjud, and Sunnah fasting. "
+            return ("Worship reminders have been turned on: prayer, Duha/Tahajjud, "
+                    "Sunnah fasting, and Khaf. "
                     "Use the individual commands to tailor them.") if enabled else (
-                    "All worship reminders are disabled. Your individual choices are saved.")
+                    "All worship reminders have been turned off. "
+                    "Your individual choices are saved.")
         if cmd in {"/fasting_on", "/fasting_off"}:
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
@@ -767,7 +925,8 @@ class MonitorService:
             self.db.set_user(chat, "sunnah_fasting_reminders", enabled)
             if enabled:
                 self.db.set_user(chat, "worship_reminders", 1)
-            return "Sunnah Monday/Thursday fasting reminders enabled." if enabled else "Sunnah Monday/Thursday fasting reminders disabled."
+            return ("Sunnah Monday/Thursday fasting reminders have been turned on."
+                    if enabled else "Sunnah Monday/Thursday fasting reminders have been turned off.")
         if cmd in {"/prayer_on", "/prayer_off"}:
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
@@ -775,7 +934,8 @@ class MonitorService:
             self.db.set_user(chat, "prayer_reminders", enabled)
             if enabled:
                 self.db.set_user(chat, "worship_reminders", 1)
-            return "Daily prayer and Nawafil reminders enabled." if enabled else "Daily prayer and Nawafil reminders disabled."
+            return ("Daily prayer and Nawafil reminders have been turned on (enabled)."
+                    if enabled else "Daily prayer and Nawafil reminders have been turned off.")
         if cmd in {"/duha_tahajjud_on", "/duha_tahajjud_off"}:
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
@@ -783,7 +943,8 @@ class MonitorService:
             self.db.set_user(chat, "duha_tahajjud_reminders", enabled)
             if enabled:
                 self.db.set_user(chat, "worship_reminders", 1)
-            return "Solatul Duha and Tahajjud reminders enabled." if enabled else "Solatul Duha and Tahajjud reminders disabled."
+            return ("Solatul Duha and Tahajjud reminders have been turned on."
+                    if enabled else "Solatul Duha and Tahajjud reminders have been turned off.")
         if cmd == "/timezone":
             if len(raw.split(maxsplit=1)) != 2:
                 return "Use an IANA timezone, for example: /timezone Africa/Lagos"
@@ -800,31 +961,21 @@ class MonitorService:
             user = self.db.user(chat)
             if not user:
                 return "No notification settings found."
-            return (
-                "Your Notification Settings\n\n"
-                f"Daily Hijri Date: {'ON' if user['daily_hijri'] else 'OFF'}\n"
-                f"Moon-Sighting Alerts: {'ON' if user['announcements'] else 'OFF'}\n"
-                f"Fasting Reminders: {'ON' if user['fasting_reminders'] else 'OFF'}\n"
-                f"13th Reminder: {'ON' if '13' in user['reminder_days'].split(',') else 'OFF'}\n"
-                f"14th Reminder: {'ON' if '14' in user['reminder_days'].split(',') else 'OFF'}\n"
-                f"Worship Reminders: {'ON' if user['worship_reminders'] else 'OFF'}\n"
-                f"Sunnah Fasting (Mon/Thu): {'ON' if user['sunnah_fasting_reminders'] else 'OFF'}\n"
-                f"Prayer & Nawafil: {'ON' if user['prayer_reminders'] else 'OFF'}\n"
-                f"Duha & Tahajjud: {'ON' if user['duha_tahajjud_reminders'] else 'OFF'}\n"
-                f"Timezone: {user['timezone']}"
+            lines = [
+                f"{label}: {'ON' if user[field] else 'OFF'}"
+                for label, field in SETTING_LABELS
+            ]
+            selected_days = set(user["reminder_days"].split(","))
+            lines.extend(
+                f"{day}th Reminder: {'ON' if day in selected_days else 'OFF'}"
+                for day in ("13", "14")
             )
+            return "Your Notification Settings\n\n" + "\n".join(lines)
         if cmd == "/status":
             user = self.db.user(chat)
             if not user:
                 return "No status found."
-            return (
-                f"Announcements: {'on' if user['announcements'] else 'off'}\n"
-                f"Daily Hijri: {'on' if user['daily_hijri'] else 'off'}\n"
-                f"Fasting reminders: {'on' if user['fasting_reminders'] else 'off'} "
-                f"({user['reminder_days']})\n"
-                f"Worship reminders: {'on' if user['worship_reminders'] else 'off'}\n"
-                f"Timezone: {user['timezone']}"
-            )
+            return self.command(chat, "/settings", admin)
 
         if not admin:
             return None

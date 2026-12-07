@@ -22,9 +22,14 @@ Before confirmation, `/date` and `/hijri` report verification-in-progress rather
 
 Users: `/start`, `/subscribe`, `/unsubscribe`, `/status`, `/reminders_on`, `/reminders_off`, `/settings`, `/reminders_13`, `/reminders_14`, `/reminders_both`, `/help`.
 
+New users start with notification subscriptions and reminder preferences enabled.
+Existing users' saved preferences are preserved. `/settings` displays inline
+buttons for each preference; using a button saves the change and returns a button
+to reverse it.
+
 ### Worship reminders
 
-Worship reminders are opt-in and use each user's IANA timezone (defaulting to
+Worship reminders use each user's IANA timezone (defaulting to
 `TIMEZONE`, or `Africa/Lagos`). Use `/worship_on` to enable all of them, or
 enable categories independently with `/fasting_on`, `/prayer_on`, and
 `/duha_tahajjud_on`; their matching `_off` commands disable them. Set the local
@@ -38,6 +43,9 @@ defaults to 900, allowing a recent missed tick after restart without sending old
 notifications. Each delivery uses a durable per-user, local-date key, preventing duplicates.
 Message copy can be overridden with `WORSHIP_REMINDER_<ID>_MESSAGE` (for example
 `WORSHIP_REMINDER_SUBH_MESSAGE`); see `worship_reminders.py` for IDs and defaults.
+Surah Al-Kahf (Khaf) reminders run on Thursday at 19:30 and Friday at 17:20 in
+each user's configured timezone. These are local clock times, as selected for
+this deployment; the project does not currently calculate prayer times.
 
 Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
 
@@ -75,7 +83,8 @@ SQLite extension:
    `declarations`, `deliveries`, `processed_updates`, `activity`,
    `calendar_audit`, `calendar_initializations`, and `workflow_events`. The `users`
    table must also include the additive `worship_reminders`, `sunnah_fasting_reminders`,
-   `prayer_reminders`, and `duha_tahajjud_reminders` integer columns. Enable
+   `prayer_reminders`, `duha_tahajjud_reminders`, `khaf_thursday_reminders`, and
+   `khaf_friday_reminders` integer columns. Enable
    CloudSync for each table.
 4. Set a writable `DATABASE_PATH` for the local replica (for example
    `data/monitor.sqlite3`) and add all environment values to Render; never commit

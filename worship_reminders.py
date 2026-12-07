@@ -27,6 +27,10 @@ REMINDERS = (
      "Sunnah fasting reminder\n\nTomorrow is Monday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you."),
     ("thursday_fast", "fasting", time(19, 0), 2,
      "Sunnah fasting reminder\n\nTomorrow is Thursday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you."),
+    ("khaf_thursday", "khaf_thursday", time(19, 30), 3,
+     "A gentle reminder to read Surah Al-Kahf (Khaf) in preparation for Friday."),
+    ("khaf_friday", "khaf_friday", time(17, 20), 4,
+     "A gentle reminder to read Surah Al-Kahf (Khaf) today."),
 )
 
 

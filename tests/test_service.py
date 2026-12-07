@@ -1,5 +1,10 @@
 import unittest
 import os
+import json
+import sqlite3
+import tempfile
+import threading
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -7,7 +12,7 @@ from hijri_calendar import HijriCalendar
 from moon_months import get_next_month
 from moon_scoring import score_tweet
 from storage import Database
-from web import make_handler
+from web import ApplicationServer, make_handler
 from service import MonitorService
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
@@ -147,4 +152,154 @@ class Tests(unittest.TestCase):
   self.assertEqual(user["timezone"],"Europe/London")
   self.assertEqual(user["worship_reminders"],1)
   self.assertEqual(user["prayer_reminders"],1)
+
+ def test_new_user_preferences_default_on_without_resetting_existing_values(self):
+  update={"message":{"chat":{"id":100,"type":"private"},
+   "from":{"id":200,"username":"new-user"}}}
+  self.db.register_telegram_update(update)
+  fields=("announcements","reminders","daily_hijri","fasting_reminders",
+   "worship_reminders","sunnah_fasting_reminders","prayer_reminders",
+   "duha_tahajjud_reminders","khaf_thursday_reminders",
+   "khaf_friday_reminders","moon_sighting_subscription")
+  user=self.db.user(100)
+  self.assertTrue(all(user[field] == 1 for field in fields))
+  self.assertEqual(user["reminder_days"],"13,14")
+  self.db.set_user(100,"announcements",0)
+  self.db.set_user(100,"khaf_thursday_reminders",0)
+  update["message"]["from"]["username"]="updated"
+  self.db.register_telegram_update(update)
+  user=self.db.user(100)
+  self.assertEqual(user["announcements"],0)
+  self.assertEqual(user["khaf_thursday_reminders"],0)
+
+ def test_reminder_toggle_callback_persists_and_returns_reverse_shortcut(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  update={"update_id":1001,"callback_query":{"id":"callback-1",
+   "data":"toggle:khaf_thursday_reminders:0",
+   "message":{"chat":{"id":10,"type":"private"}},"from":{"id":20}}}
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   self.assertTrue(service.handle_webhook_update(update))
+   self.assertEqual(self.db.user(10)["khaf_thursday_reminders"],0)
+   self.assertIn("turned off",send.call_args.args[1])
+   self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
+    "toggle:khaf_thursday_reminders:1")
+   update["update_id"]=1002
+   update["callback_query"]["id"]="callback-2"
+   update["callback_query"]["data"]="toggle:khaf_thursday_reminders:1"
+   self.assertTrue(service.handle_webhook_update(update))
+   self.assertEqual(self.db.user(10)["khaf_thursday_reminders"],1)
+   self.assertIn("turned on",send.call_args.args[1])
+   self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
+    "toggle:khaf_thursday_reminders:0")
+
+ def test_polling_callback_toggles_the_saved_preference(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  update={"update_id":1003,"callback_query":{"id":"callback-poll",
+   "data":"toggle:khaf_friday_reminders:0",
+   "message":{"chat":{"id":10,"type":"private"}},"from":{"id":20}}}
+  with patch.object(service.telegram,"updates",return_value=[update]), \
+   patch.object(service.telegram,"send",return_value={"ok":True}) as send, \
+   patch.object(service.telegram,"answer_callback_query") as answer:
+   service.handle_commands()
+  self.assertEqual(self.db.user(10)["khaf_friday_reminders"],0)
+  self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
+   "toggle:khaf_friday_reminders:1")
+  answer.assert_called_once_with("callback-poll")
+
+ def test_settings_shortcuts_match_saved_values_and_target_each_setting(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"daily_hijri",0)
+  self.db.set_user(10,"khaf_friday_reminders",0)
+  self.db.set_user(10,"reminder_days","14")
+  text=service.command(10,"/settings",False)
+  markup=service._reply_markup(10,"/settings")
+  buttons=[row[0] for row in markup["inline_keyboard"]]
+  self.assertIn("Daily Hijri Date: OFF",text)
+  self.assertIn("Khaf Friday: OFF",text)
+  expected={
+   "Daily Hijri Date: Turn On":"toggle:daily_hijri:1",
+   "Khaf Friday: Turn On":"toggle:khaf_friday_reminders:1",
+   "13th Reminder: Turn On":"toggle:reminder_day_13:1",
+   "14th Reminder: Turn Off":"toggle:reminder_day_14:0",
+  }
+  for title,callback_data in expected.items():
+   button=next(item for item in buttons if item["text"]==title)
+   self.assertEqual(button["callback_data"],callback_data)
+  service.command(10,"toggle:daily_hijri:1",False)
+  self.assertEqual(self.db.user(10)["daily_hijri"],1)
+  status_markup=service._reply_markup(10,"/status")
+  self.assertEqual(status_markup["inline_keyboard"][0][0]["text"],
+   "Daily Hijri Date: Turn Off")
+
+ def test_schema_migration_preserves_existing_preferences(self):
+  with tempfile.TemporaryDirectory() as directory:
+   path=Path(directory)/"legacy.sqlite3"
+   legacy=sqlite3.connect(path)
+   legacy.execute("""CREATE TABLE users(
+    chat_id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL DEFAULT 0,
+    announcements INTEGER NOT NULL DEFAULT 0,reminders INTEGER NOT NULL DEFAULT 0,
+    reminder_days TEXT NOT NULL DEFAULT '13,14',daily_hijri INTEGER NOT NULL DEFAULT 0,
+    fasting_reminders INTEGER NOT NULL DEFAULT 0,worship_reminders INTEGER NOT NULL DEFAULT 0,
+    sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,prayer_reminders INTEGER NOT NULL DEFAULT 0,
+    duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
+    language TEXT NOT NULL DEFAULT 'en',registered_at TEXT NOT NULL DEFAULT '')""")
+   legacy.execute(
+    "INSERT INTO users(chat_id,user_id,announcements,reminders,fasting_reminders) "
+    "VALUES(1,2,0,0,0)")
+   legacy.commit()
+   legacy.close()
+   migrated=Database(path)
+   user=migrated.user(1)
+   self.assertEqual(user["announcements"],0)
+   self.assertEqual(user["fasting_reminders"],0)
+   self.assertEqual(user["khaf_thursday_reminders"],0)
+   versions={row["version"] for row in migrated.conn.execute(
+    "SELECT version FROM schema_migrations")}
+   self.assertIn(3,versions)
+   migrated.conn.close()
+
+ def test_disabled_khaf_reminder_is_skipped_then_resumes_without_duplicates(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"khaf_friday_reminders",0)
+  now=datetime(2026,12,11,16,21,tzinfo=ZoneInfo("UTC"))
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   service.worship_reminders(now)
+   self.assertEqual(send.call_count,0)
+   self.db.set_user(10,"khaf_friday_reminders",1)
+   service.worship_reminders(now)
+   service.worship_reminders(now)
+  self.assertEqual(send.call_count,1)
+  self.assertIn("Surah Al-Kahf",send.call_args.args[1])
+
+ def test_khaf_thursday_reminder_runs_at_local_schedule(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  now=datetime(2026,12,10,18,31,tzinfo=ZoneInfo("UTC"))
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   service.worship_reminders(now)
+   service.worship_reminders(now)
+  self.assertEqual(send.call_count,1)
+  self.assertIn("preparation for Friday",send.call_args.args[1])
+
+ def test_health_endpoint_returns_200_json(self):
+  server=ApplicationServer(("127.0.0.1",0),make_handler(None,"/webhook",None))
+  thread=threading.Thread(target=server.serve_forever,daemon=True)
+  thread.start()
+  try:
+   with urllib.request.urlopen(
+    f"http://127.0.0.1:{server.server_address[1]}/health") as response:
+    self.assertEqual(response.status,200)
+    self.assertEqual(json.loads(response.read()),{"status":"ok"})
+  finally:
+   server.shutdown()
+   thread.join(timeout=2)
+   server.server_close()
 if __name__=="__main__":unittest.main()

@@ -38,6 +38,8 @@ class Database:
                     sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,
                     prayer_reminders INTEGER NOT NULL DEFAULT 0,
                     duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
+                    khaf_thursday_reminders INTEGER NOT NULL DEFAULT 0,
+                    khaf_friday_reminders INTEGER NOT NULL DEFAULT 0,
                     timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
                     language TEXT NOT NULL DEFAULT 'en',
                     registered_at TEXT NOT NULL DEFAULT '');
@@ -113,6 +115,8 @@ class Database:
                 "sunnah_fasting_reminders": "INTEGER NOT NULL DEFAULT 0",
                 "prayer_reminders": "INTEGER NOT NULL DEFAULT 0",
                 "duha_tahajjud_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "khaf_thursday_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "khaf_friday_reminders": "INTEGER NOT NULL DEFAULT 0",
                 "language": "TEXT NOT NULL DEFAULT 'en'",
                 "username": "TEXT",
                 "first_name": "TEXT",
@@ -151,6 +155,9 @@ class Database:
                 "WHERE fasting_reminders=0 AND reminders=1")
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(2,?) ON CONFLICT(version) DO NOTHING",
+                (self.now(),))
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?) ON CONFLICT(version) DO NOTHING",
                 (self.now(),))
             self.conn.commit()
 
@@ -215,15 +222,19 @@ class Database:
                 """INSERT INTO users(chat_id,user_id,username,first_name,last_name,display_name,
                 language_code,is_bot,private_chat_id,registered_at,first_interaction_at,
                 last_interaction_at,last_interaction_type,last_command,last_known_chat_type,
-                account_status,timezone)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                account_status,timezone,announcements,reminders,daily_hijri,fasting_reminders,
+                worship_reminders,sunnah_fasting_reminders,prayer_reminders,
+                duha_tahajjud_reminders,khaf_thursday_reminders,khaf_friday_reminders,
+                moon_sighting_subscription)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (chat_id, user_id, profile.get("username"), profile.get("first_name"),
                  profile.get("last_name"), display_name, profile.get("language_code"),
                  1 if profile.get("is_bot") else 0,
                  chat_id if profile.get("chat_type") == "private" else None,
                  now, now, now, profile.get("interaction_type"),
                  profile.get("last_command"), profile.get("chat_type"), "active",
-                 profile.get("timezone", os.getenv("TIMEZONE", "Africa/Lagos"))))
+                 profile.get("timezone", os.getenv("TIMEZONE", "Africa/Lagos")),
+                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
 
     def register_telegram_update(self, update):
         callback = update.get("callback_query")
@@ -255,6 +266,7 @@ class Database:
             "fasting_reminders", "timezone", "language", "moon_sighting_subscription",
             "privacy_notice_accepted", "worship_reminders", "sunnah_fasting_reminders",
             "prayer_reminders", "duha_tahajjud_reminders",
+            "khaf_thursday_reminders", "khaf_friday_reminders",
         }:
             raise ValueError("invalid preference")
         with self.lock, self.conn:

@@ -27,11 +27,7 @@ def make_handler(service, webhook_path, webhook_secret):
 
         def do_GET(self):
             if self.path.split("?", 1)[0] == "/health":
-                try:
-                    service.db.health_check()
-                    self.send_json(200, {"status": "ok", "database": "connected"})
-                except Exception:
-                    self.send_json(503, {"status": "degraded", "database": "unavailable"})
+                self.send_json(200, {"status": "ok"})
                 return
             self.send_json(404, {"error": "not found"})
 

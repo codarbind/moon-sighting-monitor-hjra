@@ -81,6 +81,8 @@ class PostgresDatabase(Database):
                     sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,
                     prayer_reminders INTEGER NOT NULL DEFAULT 0,
                     duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
+                    khaf_thursday_reminders INTEGER NOT NULL DEFAULT 0,
+                    khaf_friday_reminders INTEGER NOT NULL DEFAULT 0,
                     timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
                     language TEXT NOT NULL DEFAULT 'en',
                     registered_at TEXT NOT NULL DEFAULT '',
@@ -141,7 +143,8 @@ class PostgresDatabase(Database):
                 "ON CONFLICT (version) DO NOTHING", (self.now(),))
             # Safe additive migration for databases created by earlier releases.
             for column in ("worship_reminders", "sunnah_fasting_reminders",
-                           "prayer_reminders", "duha_tahajjud_reminders"):
+                           "prayer_reminders", "duha_tahajjud_reminders",
+                           "khaf_thursday_reminders", "khaf_friday_reminders"):
                 self.conn.execute(
                     f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} INTEGER NOT NULL DEFAULT 0")
             self.conn.execute(
@@ -150,6 +153,9 @@ class PostgresDatabase(Database):
             self.conn.execute(
                 "UPDATE users SET fasting_reminders=reminders "
                 "WHERE fasting_reminders=0 AND reminders=1")
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?) "
+                "ON CONFLICT (version) DO NOTHING", (self.now(),))
 
     def claim_delivery(self, kind, event, chat_id):
         with self.lock:
