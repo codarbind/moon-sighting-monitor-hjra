@@ -46,13 +46,20 @@ def validate_config(args):
 
 def run_scheduler(service, stop_event):
     while not stop_event.wait(max(5, int(os.getenv("SCHEDULER_TICK_SECONDS", "30")))):
-        service.reminders()
-        service.worship_reminders()
-        service.daily_broadcasts()
-        service.run_calendar_initialization()
-        now = datetime.now()
-        if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or service.db.get_state("monitoring") == "1":
-            service.check_declarations()
+        try:
+            service.reminders()
+            service.worship_reminders()
+            service.daily_broadcasts()
+            service.run_calendar_initialization()
+            now = datetime.now()
+            if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or service.db.get_state("monitoring") == "1":
+                service.check_declarations()
+        except Exception as exc:
+            logging.exception("Scheduler tick failed")
+            try:
+                service.db.log("ERROR", f"Scheduler tick failed: {exc}")
+            except Exception:
+                logging.exception("Unable to persist scheduler error")
 
 
 def main() -> int:
