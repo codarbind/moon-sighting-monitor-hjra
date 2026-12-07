@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, time
+from hijri_calendar import ISLAMIC_DAY_NOTIFICATION_TIME, MAGHRIB_TIME
 
 
 # weekday uses Python's convention: Monday=0, Sunday=6.
@@ -17,10 +18,14 @@ REMINDERS = (
      "Zuhr reminder\n\nPrepare early for Zuhr prayer and its Nawafil. May Allah grant us presence of heart in our salah."),
     ("asr", "prayer", time(15, 40), None,
      "Asr reminder\n\nPrepare early for Asr prayer. May Allah help us guard our prayers at their proper times."),
-    ("tahajjud_plan", "special", time(16, 0), None,
-     "Tahajjud reminder\n\nPlan gently for Tahajjud tonight: rest with intention and ask Allah for the strength to rise in the last part of the night."),
-    ("maghrib", "prayer", time(18, 30), None,
+    ("tabaraka", "special", time(21, 10), None,
+     "Surah Al-Mulk (Tabaraka) reminder\n\nTake a few moments tonight to read Surah Al-Mulk. May Allah make the Qur'an a light and protection for you."),
+    ("tahajjud_plan", "special", time(21, 30), None,
+     "Tahajjud reminder\n\nPrepare for Tahajjud tonight with the intention to rise and observe this blessed prayer. May Allah make it easy for you."),
+    ("maghrib", "prayer", MAGHRIB_TIME, None,
      "Maghrib reminder\n\nMaghrib is approaching. Prepare to meet the prayer on time. May Allah accept your salah."),
+    ("islamic_new_day", "daily_hijri", ISLAMIC_DAY_NOTIFICATION_TIME, None,
+     "The new Islamic day has begun after Maghrib."),
     ("isha", "prayer", time(19, 40), None,
      "Isha reminder\n\nPrepare for Isha prayer. End the day with remembrance, gratitude, and hope in Allah's mercy."),
     ("monday_fast", "fasting", time(19, 0), 6,
@@ -32,6 +37,7 @@ REMINDERS = (
     ("khaf_friday", "khaf_friday", time(17, 20), 4,
      "A gentle reminder to read Surah Al-Kahf (Khaf) today."),
 )
+REMINDER_CUTOFFS = {"tabaraka": "tahajjud_plan"}
 
 
 def message(reminder_id: str, default: str) -> str:
@@ -45,6 +51,13 @@ def due_reminders(local_now: datetime, grace_seconds: int):
     for reminder_id, category, at, weekday, default_message in REMINDERS:
         if weekday is not None and local_now.weekday() != weekday:
             continue
+        cutoff_id = REMINDER_CUTOFFS.get(reminder_id)
+        if cutoff_id:
+            cutoff_time = next(
+                scheduled_time for candidate_id, _, scheduled_time, _, _ in REMINDERS
+                if candidate_id == cutoff_id)
+            if local_now.time().replace(tzinfo=None) >= cutoff_time:
+                continue
         scheduled = local_now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
         elapsed = (local_now - scheduled).total_seconds()
         if 0 <= elapsed <= grace_seconds:

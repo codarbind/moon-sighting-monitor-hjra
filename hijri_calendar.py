@@ -1,8 +1,11 @@
 """Administrator-correctable Hijri anchor; deliberately no Gregorian approximation."""
-from datetime import date,datetime,timedelta
+from datetime import date,datetime,time,timedelta
 from zoneinfo import ZoneInfo
 from moon_months import get_next_month, normalize, MONTHS
 LAGOS=ZoneInfo("Africa/Lagos")
+MAGHRIB_TIME=time(18,30)
+ISLAMIC_DAY_NOTIFICATION_TIME=time(18,45)
+
 class HijriCalendar:
  def __init__(self,db):self.db=db
  def set_anchor(self,month,start_date,source="admin"):
@@ -19,10 +22,17 @@ class HijriCalendar:
    if wanted in {normalize(month["name"]),*(normalize(x) for x in month["aliases"])}:
     return month["name"]
   raise ValueError("Unknown Hijri month")
- def current(self,now=None):
+ def current(self,now=None,timezone=None):
   month,start=self.db.get_state("hijri_month"),self.db.get_state("hijri_start")
   if not month or not start:return None
-  today=(now or datetime.now(LAGOS)).astimezone(LAGOS).date();day=(today-date.fromisoformat(start)).days+1
+  timezone=timezone or LAGOS
+  local_now=now or datetime.now(timezone)
+  if local_now.tzinfo is None:local_now=local_now.replace(tzinfo=timezone)
+  else:local_now=local_now.astimezone(timezone)
+  today=local_now.date()
+  if local_now.time().replace(tzinfo=None)>=MAGHRIB_TIME:
+   today+=timedelta(days=1)
+  day=(today-date.fromisoformat(start)).days+1
   month_days=self.db.get_state("hijri_month_days")
   month_days=int(month_days) if month_days and month_days.isdigit() else None
   needs_review=day>=30 and not month_days

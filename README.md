@@ -38,16 +38,21 @@ enable categories independently with `/fasting_on`, `/prayer_on`, and
 timezone with `/timezone Africa/Lagos`.
 
 Prayer/Nawafil reminders are sent at 05:40 (Subh), 13:00 (Zuhr), 15:40 (Asr),
-18:30 (Maghrib), and 19:40 (Isha). Solatul Duha is reminded at 09:00 and 11:00,
-and Tahajjud planning at 16:00. Sunnah fasting preparation is sent at 19:00 on
-Sunday and Wednesday for Monday and Thursday respectively. `WORSHIP_REMINDER_GRACE_SECONDS`
+18:30 (Maghrib), and 19:40 (Isha). Solatul Duha is reminded at 09:00 and 11:00.
+Surah Al-Mulk (Tabaraka) is reminded at 21:10 and Tahajjud preparation at 21:30.
+Sunnah fasting preparation is sent at 19:00 on Sunday and Wednesday for Monday
+and Thursday respectively. The Islamic date changes at the scheduled 18:30
+Maghrib time, and daily Hijri subscribers receive the new date at 18:45. Every
+reminder includes a Qur'an reading confirmation button. `WORSHIP_REMINDER_GRACE_SECONDS`
 defaults to 900, allowing a recent missed tick after restart without sending old
 notifications. Each delivery uses a durable per-user, local-date key, preventing duplicates.
 Message copy can be overridden with `WORSHIP_REMINDER_<ID>_MESSAGE` (for example
 `WORSHIP_REMINDER_SUBH_MESSAGE`); see `worship_reminders.py` for IDs and defaults.
 Surah Al-Kahf (Khaf) reminders run on Thursday at 19:30 and Friday at 17:20 in
 each user's configured timezone. These are local clock times, as selected for
-this deployment; the project does not currently calculate prayer times.
+this deployment; the project does not currently calculate prayer times. The
+Maghrib boundary follows the existing fixed 18:30 local schedule, not an
+astronomical prayer-time calculation.
 Duha and Khaf reminders include an "I've done it" button. Completions are stored
 per Telegram user, reminder, and local date.
 

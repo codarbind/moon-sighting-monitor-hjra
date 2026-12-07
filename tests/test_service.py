@@ -17,6 +17,7 @@ from web import ApplicationServer, make_handler
 from service import MonitorService
 from postgres_database import _PostgresConnection
 from telegram_api import Telegram
+from worship_reminders import due_reminders
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
 
@@ -31,6 +32,23 @@ class Tests(unittest.TestCase):
  def test_day_29_and_anchor(self):
   c=HijriCalendar(self.db);c.set_anchor("Shaban","2026-02-17")
   d=c.current(datetime(2026,3,17,tzinfo=ZoneInfo("Africa/Lagos")));self.assertEqual(d["day"],29)
+ def test_hijri_date_changes_at_maghrib_and_not_midnight(self):
+  calendar=HijriCalendar(self.db);calendar.set_anchor("Shaban","2026-12-06")
+  timezone=ZoneInfo("Africa/Lagos")
+  before=calendar.current(datetime(2026,12,6,18,29,tzinfo=timezone),timezone)
+  after=calendar.current(datetime(2026,12,6,18,30,tzinfo=timezone),timezone)
+  midnight=calendar.current(datetime(2026,12,7,0,1,tzinfo=timezone),timezone)
+  next_maghrib=calendar.current(datetime(2026,12,7,18,30,tzinfo=timezone),timezone)
+  self.assertEqual((before["day"],before["today"]),(1,"2026-12-06"))
+  self.assertEqual((after["day"],after["today"]),(2,"2026-12-07"))
+  self.assertEqual((midnight["day"],midnight["today"]),(2,"2026-12-07"))
+  self.assertEqual((next_maghrib["day"],next_maghrib["today"]),(3,"2026-12-08"))
+ def test_day_29_declaration_window_survives_maghrib_transition(self):
+  service=MonitorService(db=self.db)
+  service.calendar.set_anchor("Shaban","2026-12-01")
+  after_maghrib=datetime(2026,12,29,22,0,tzinfo=ZoneInfo("Africa/Lagos"))
+  self.assertEqual(service.calendar.current(after_maghrib)["day"],30)
+  self.assertEqual(service._declaration_calendar_date(after_maghrib)["day"],29)
  def test_delivery_is_idempotent(self):self.assertTrue(self.db.claim_delivery("reminder","x",7));self.assertFalse(self.db.claim_delivery("reminder","x",7))
  def test_opt_preferences(self):
   self.db.upsert_user(1,2);self.db.set_user(1,"announcements",1);self.assertEqual(len(self.db.subscribers("announcement")),1);self.db.set_user(1,"announcements",0);self.assertEqual(len(self.db.subscribers("announcement")),0)
@@ -77,6 +95,23 @@ class Tests(unittest.TestCase):
   self.assertIn("Shaban",service.command(10,"/date",False))
   service.command(10,"/daily_on",False)
   self.assertEqual(self.db.user(10)["daily_hijri"],1)
+ def test_date_command_uses_maghrib_and_user_timezone(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  service.calendar.set_anchor("Shaban","2026-12-06")
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"timezone","America/New_York")
+  timezone=ZoneInfo("America/New_York")
+  with patch("service.datetime") as mocked_datetime:
+   mocked_datetime.now.return_value=datetime(2026,12,6,18,29,tzinfo=timezone)
+   before=service.command(10,"/date",False)
+   mocked_datetime.now.return_value=datetime(2026,12,6,18,30,tzinfo=timezone)
+   after=service.command(10,"/date",False)
+  self.assertIn("Hijri: 1 Shaban",before)
+  self.assertIn("Gregorian: Sunday, 06 December 2026",before)
+  self.assertIn("Hijri: 2 Shaban",after)
+  self.assertIn("Gregorian: Monday, 07 December 2026",after)
+  self.assertIn("Timezone: America/New_York",after)
  def test_admin_calendar_confirmation(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   os.environ["TELEGRAM_ADMIN_IDS"]="20"
@@ -200,6 +235,78 @@ class Tests(unittest.TestCase):
   with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
    service.worship_reminders(datetime(2026,12,9,18,1,tzinfo=ZoneInfo("UTC")))
   self.assertEqual(send.call_count,0)
+ def test_tabaraka_and_tahajjud_run_at_separate_local_times(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  timezone=ZoneInfo("Africa/Lagos")
+  tabaraka_due=list(due_reminders(datetime(2026,12,7,21,10,tzinfo=timezone),900))
+  tahajjud_due=list(due_reminders(datetime(2026,12,7,21,30,tzinfo=timezone),900))
+  self.assertIn("tabaraka",[reminder[0] for reminder in tabaraka_due])
+  self.assertNotIn("tahajjud_plan",[reminder[0] for reminder in tabaraka_due])
+  self.assertNotIn("tabaraka",[reminder[0] for reminder in tahajjud_due])
+  delayed_tabaraka=list(due_reminders(
+   datetime(2026,12,7,21,30,tzinfo=timezone),3600))
+  self.assertNotIn("tabaraka",[reminder[0] for reminder in delayed_tabaraka])
+  self.assertIn("tahajjud_plan",[reminder[0] for reminder in tahajjud_due])
+  for local_time, reminder_id, phrase in (
+   (datetime(2026,12,7,21,10,tzinfo=timezone),"tabaraka","Surah Al-Mulk"),
+   (datetime(2026,12,7,21,30,tzinfo=timezone),"tahajjud_plan","observe this blessed prayer"),
+  ):
+   with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+    service.worship_reminders(local_time.astimezone(ZoneInfo("UTC")))
+    service.worship_reminders(local_time.astimezone(ZoneInfo("UTC")))
+   send.assert_called_once()
+   self.assertIn(phrase,send.call_args.args[1])
+   self.assertEqual(
+    send.call_args.args[2]["inline_keyboard"][-1][0]["callback_data"],
+    "quran_read")
+
+ def test_new_islamic_day_notification_is_after_maghrib_and_idempotent(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  service.calendar.set_anchor("Shaban","2026-12-06")
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"worship_reminders",0)
+  before=datetime(2026,12,6,17,44,tzinfo=ZoneInfo("UTC"))
+  due=datetime(2026,12,6,17,45,tzinfo=ZoneInfo("UTC"))
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   service.worship_reminders(before)
+   self.assertEqual(send.call_count,0)
+   service.worship_reminders(due)
+   service.worship_reminders(due)
+  send.assert_called_once()
+  self.assertIn("2 Shaban 1447 AH",send.call_args.args[1])
+  self.assertIn("Monday, 07 December 2026",send.call_args.args[1])
+  self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
+   "quran_read")
+
+ def test_quran_button_is_added_to_all_reminder_delivery_kinds(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   for kind in ("reminder","worship_reminder","islamic_new_day"):
+    service._send_once(kind,kind,10,"A reminder")
+  self.assertEqual(send.call_count,3)
+  for call in send.call_args_list:
+   self.assertEqual(
+    call.args[2]["inline_keyboard"][-1][0]["callback_data"],
+    "quran_read")
+
+ def test_quran_confirmation_callback_is_acknowledged_without_command_dispatch(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  update={"update_id":1301,"callback_query":{"id":"quran-1",
+   "data":"quran_read","message":{"chat":{"id":10,"type":"private"}},
+   "from":{"id":20}}}
+  with patch.object(service.telegram,"answer_callback_query") as answer, \
+   patch.object(service.telegram,"send") as send, \
+   patch.object(service,"command") as command:
+   self.assertTrue(service.handle_webhook_update(update))
+  answer.assert_called_once_with(
+   "quran-1","Alhamdulillah! May Allah bless your recitation.")
+  send.assert_not_called()
+  command.assert_not_called()
 
  def test_worship_reminders_use_user_timezone_and_retry_failures(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"

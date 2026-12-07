@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from hijri_calendar import HijriCalendar
+from hijri_calendar import HijriCalendar, MAGHRIB_TIME
 from moon_rss import fetch_recent_tweets
 from moon_scoring import score_tweet
 from moon_verifier import verify_tweet
@@ -48,6 +48,13 @@ class MonitorService:
         self._ensure_calendar_initialization()
 
     def _send_once(self, kind, event, chat, text, reply_markup=None):
+        if kind in {"reminder", "worship_reminder", "islamic_new_day"}:
+            rows = list((reply_markup or {}).get("inline_keyboard", []))
+            rows.append([{
+                "text": "Have you read the Qur'an today?",
+                "callback_data": "quran_read",
+            }])
+            reply_markup = {"inline_keyboard": rows}
         if not self.db.claim_delivery(kind, event, chat):
             return False
         try:
@@ -501,6 +508,20 @@ class MonitorService:
             return False
         return day == 29
 
+    def _declaration_calendar_date(self, now=None):
+        now = now or datetime.now(LAGOS)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=LAGOS)
+        else:
+            now = now.astimezone(LAGOS)
+        if now.time().replace(tzinfo=None) >= MAGHRIB_TIME:
+            # Declaration polling runs after sunset but belongs to the Hijri
+            # day that ended at Maghrib, matching the existing day-29 window.
+            now = now.replace(
+                hour=MAGHRIB_TIME.hour, minute=MAGHRIB_TIME.minute,
+                second=0, microsecond=0) - timedelta(microseconds=1)
+        return self.calendar.current(now, LAGOS)
+
     def _rss_attempt_state_key(self, current):
         return "declaration_rss:" + ":".join(
             (str(current["year"]), current["month"], current["start_date"]))
@@ -537,7 +558,7 @@ class MonitorService:
     def check_declarations(self, force=False):
         if force:
             LOG.info("Manual RSS check requested; day-29 and retry limits remain enforced.")
-        current = self.calendar.current()
+        current = self._declaration_calendar_date()
         if not current or not current["valid"] or current["day"] != 29:
             return
         state_key = self._rss_attempt_state_key(current)
@@ -678,10 +699,13 @@ class MonitorService:
         """Return a safe IANA zone, preserving Africa/Lagos as the fallback."""
         configured = os.getenv("TIMEZONE", "Africa/Lagos")
         try:
-            return ZoneInfo(str(user["timezone"] or configured))
+            return ZoneInfo(str(user["timezone"] or configured) if user else configured)
         except Exception:
-            LOG.warning("Invalid timezone for chat %s: %r; using %s",
-                        user["chat_id"], user["timezone"], configured)
+            if user:
+                LOG.warning("Invalid timezone for chat %s: %r; using %s",
+                            user["chat_id"], user["timezone"], configured)
+            else:
+                LOG.warning("Invalid default timezone %r; using Africa/Lagos", configured)
             try:
                 return ZoneInfo(configured)
             except Exception:
@@ -694,8 +718,11 @@ class MonitorService:
             now = now.replace(tzinfo=ZoneInfo("UTC"))
         grace = max(0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
         for user in self.db.subscribers("worship"):
-            local_now = now.astimezone(self._user_timezone(user))
+            timezone = self._user_timezone(user)
+            local_now = now.astimezone(timezone)
             for reminder_id, category, text in due_reminders(local_now, grace):
+                if category == "daily_hijri":
+                    continue
                 enabled = {
                     "fasting": "sunnah_fasting_reminders",
                     "prayer": "prayer_reminders",
@@ -716,6 +743,30 @@ class MonitorService:
                     }]]}
                 self._send_once(
                     "worship_reminder", event, user["chat_id"], text, reply_markup)
+
+        for user in self.db.subscribers("daily"):
+            timezone = self._user_timezone(user)
+            local_now = now.astimezone(timezone)
+            if not any(
+                reminder_id == "islamic_new_day"
+                for reminder_id, _, _ in due_reminders(local_now, grace)
+            ):
+                continue
+            current = self.calendar.current(local_now, timezone)
+            if not current or not current["valid"]:
+                continue
+            gregorian_date = date.fromisoformat(current["today"])
+            text = (
+                "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\n"
+                "A new Islamic day has begun after Maghrib.\n\n"
+                f"Islamic Date: {current['day']} {current['month']} "
+                f"{current['year']} AH\n"
+                f"Gregorian: {gregorian_date:%A, %d %B %Y}\n"
+                f"Calendar Status: {current['status'].title()}"
+            )
+            event = f"{current['today']}:{timezone.key}"
+            self._send_once(
+                "islamic_new_day", event, user["chat_id"], text)
 
     def _record_reminder_completion(self, chat, user_id, data):
         parts = data.split(":")
@@ -777,6 +828,14 @@ class MonitorService:
                     except Exception as exc:
                         self.db.log("ERROR", str(exc))
                     continue
+                if data == "quran_read":
+                    try:
+                        self.telegram.answer_callback_query(
+                            callback["id"],
+                            "Alhamdulillah! May Allah bless your recitation.")
+                    except Exception as exc:
+                        self.db.log("ERROR", str(exc))
+                    continue
                 if chat and uid:
                     self.db.register_telegram_update(update)
                     response = self.command(
@@ -831,6 +890,14 @@ class MonitorService:
                 )
                 try:
                     self.telegram.answer_callback_query(callback["id"], response)
+                except Exception as exc:
+                    self.db.log("ERROR", str(exc))
+                return True
+            if data == "quran_read":
+                try:
+                    self.telegram.answer_callback_query(
+                        callback["id"],
+                        "Alhamdulillah! May Allah bless your recitation.")
                 except Exception as exc:
                     self.db.log("ERROR", str(exc))
                 return True
@@ -976,7 +1043,9 @@ class MonitorService:
             "what date is it in islam today?",
             "what is today's islamic calendar date?",
         }:
-            current = self.calendar.current()
+            user = self.db.user(chat)
+            timezone = self._user_timezone(user)
+            current = self.calendar.current(datetime.now(timezone), timezone)
             if not current:
                 status = self._calendar_initialization_status_text()
                 if status == "FAILED_RETRY_LIMIT":
@@ -999,9 +1068,9 @@ class MonitorService:
             return (
                 "Today's Date\n\n"
                 f"Hijri: {current['day']} {current['month']} {current['year']} AH\n"
-                f"Gregorian: {datetime.now(LAGOS):%A, %d %B %Y}\n"
+                f"Gregorian: {date.fromisoformat(current['today']):%A, %d %B %Y}\n"
                 f"Calendar Status: {current['status'].title()}\n"
-                "Timezone: Africa/Lagos"
+                f"Timezone: {timezone.key}"
             )
 
         if cmd == "/subscribe":
