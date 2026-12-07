@@ -13,27 +13,75 @@ class PostgreSQLConfigurationError(RuntimeError):
 class _PostgresConnection:
     """Keep Database's SQLite-style transaction usage while using psycopg."""
 
-    def __init__(self, connection):
+    def __init__(self, connection, psycopg=None, database_url=None, row_factory=None):
         self.raw = connection
+        self._psycopg = psycopg
+        self._database_url = database_url
+        self._row_factory = row_factory
 
     def execute(self, query, params=None):
-        return self.raw.execute(query.replace("?", "%s"), params)
+        for attempt in range(2):
+            self._ensure_connected()
+            try:
+                return self.raw.execute(query.replace("?", "%s"), params)
+            except Exception as exc:
+                if attempt == 0 and self._is_connection_error(exc):
+                    self.reconnect()
+                    continue
+                raise
 
     def executescript(self, script):
         # psycopg accepts a sequence of semicolon-separated SQL statements.
-        return self.raw.execute(script)
+        return self.execute(script)
 
     def commit(self):
-        self.raw.commit()
+        for attempt in range(2):
+            self._ensure_connected()
+            try:
+                self.raw.commit()
+                return
+            except Exception as exc:
+                if attempt == 0 and self._is_connection_error(exc):
+                    self.reconnect()
+                    continue
+                raise
+
+    def _ensure_connected(self):
+        if getattr(self.raw, "closed", False):
+            self.reconnect()
+
+    def _is_connection_error(self, exc):
+        if self._psycopg is not None:
+            return isinstance(exc, self._psycopg.OperationalError)
+        return False
+
+    def reconnect(self):
+        if not self._psycopg or not self._database_url:
+            raise RuntimeError("PostgreSQL connection cannot be re-established")
+        try:
+            self.raw.close()
+        except Exception:
+            pass
+        self.raw = self._psycopg.connect(
+            self._database_url,
+            row_factory=self._row_factory,
+            connect_timeout=10,
+            application_name="moon-sighting-monitor",
+        )
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         if exc_type is None:
-            self.raw.commit()
+            self.commit()
         else:
-            self.raw.rollback()
+            try:
+                self._ensure_connected()
+                self.raw.rollback()
+            except Exception as exc:
+                if self._is_connection_error(exc):
+                    self.reconnect()
         return False
 
     def close(self):
@@ -57,7 +105,12 @@ class PostgresDatabase(Database):
             raise PostgreSQLConfigurationError(f"Unable to connect to PostgreSQL: {exc}") from exc
 
         self._psycopg = psycopg
-        self.conn = _PostgresConnection(raw_connection)
+        self.conn = _PostgresConnection(
+            raw_connection,
+            psycopg=psycopg,
+            database_url=database_url,
+            row_factory=dict_row,
+        )
         self.lock = threading.RLock()
         self.init()
 
