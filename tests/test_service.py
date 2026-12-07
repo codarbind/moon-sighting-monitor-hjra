@@ -8,12 +8,14 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from types import SimpleNamespace
 from hijri_calendar import HijriCalendar
 from moon_months import get_next_month
 from moon_scoring import score_tweet
 from storage import Database
 from web import ApplicationServer, make_handler
 from service import MonitorService
+from postgres_database import _PostgresConnection
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
 
@@ -34,6 +36,30 @@ class Tests(unittest.TestCase):
  def test_duplicate_webhook_update(self):
   self.assertTrue(self.db.claim_update(123))
   self.assertFalse(self.db.claim_update(123))
+ def test_postgres_connection_reconnects_after_lost_connection(self):
+  class FakeOperationalError(Exception):
+   pass
+
+  class LostConnection:
+   closed=False
+   def execute(self, query, params=None):
+    raise FakeOperationalError("SSL connection has been closed unexpectedly")
+
+  class ReconnectedConnection:
+   closed=False
+   def execute(self, query, params=None):
+    return "reconnected"
+
+  lost=LostConnection()
+  replacement=ReconnectedConnection()
+  wrapper=_PostgresConnection(
+   lost,
+   psycopg=SimpleNamespace(OperationalError=FakeOperationalError),
+   database_url="postgresql://test",
+   row_factory=None,
+  )
+  wrapper.reconnect=lambda: setattr(wrapper, "raw", replacement)
+  self.assertEqual(wrapper.execute("SELECT 1"), "reconnected")
  def test_service_handles_message_and_duplicate(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   service=MonitorService(db=self.db)
