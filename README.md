@@ -1,6 +1,6 @@
 # Nigerian Moon-Sighting Monitor
 
-An always-running, standard-library Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. SQLite stores users, calendar anchors, posts, declarations, activity, and delivery idempotency keys.
+An always-running, standard-library Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. SQLite stores users, calendar anchors, posts, declarations, reminder completions, activity, and delivery idempotency keys.
 
 ## Setup
 
@@ -10,13 +10,15 @@ An always-running, standard-library Python service that checks the configured of
 
    `py main.py --set-anchor Shaban 2026-02-17`
 
-4. Start it: `py main.py`. For a safe one-cycle run use `py main.py --once`; `py main.py --check-now` forces an RSS fetch.
+4. Start it: `py main.py`. For a safe one-cycle run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
 
 ## Automatic calendar initialization
 
-When no confirmed Hijri anchor exists, the bot automatically creates a persistent initialization workflow. It fetches the configured authoritative RSS feed, scores candidate declarations, and uses OpenRouter for semantic verification only. The workflow uses `CALENDAR_INIT_MAX_RETRIES` as its total attempt count (one initial fetch plus up to nine additional fetches at the default limit of 10) and stops safely in `FAILED_RETRY_LIMIT` or `NEEDS_ADMIN_REVIEW`.
+When no confirmed Hijri anchor exists, the bot automatically creates a persistent initialization workflow. To let this workflow fetch the configured RSS feed, set `HIJRI_DAY=29`; without a confirmed anchor, the bot cannot infer the Hijri day and will not fetch the feed. On day 29 it scores candidate declarations and uses OpenRouter for semantic verification only. The workflow uses `CALENDAR_INIT_MAX_RETRIES` as its total attempt count and stops in `FAILED_RETRY_LIMIT` or `NEEDS_ADMIN_REVIEW`.
 
-Before confirmation, `/date` and `/hijri` report verification-in-progress rather than an invented Hijri date. Administrator commands include `/admin_initcalendar`, `/admin_initstatus`, `/admin_retryinit`, `/admin_cancelinit`, `/admin_confirmcalendar 1448`, `/admin_candidates`, `/admin_users`, `/admin_user`, and `/admin_logs`.
+With a confirmed anchor, routine declaration checks fetch the RSS feed only on Hijri day 29. `RSS_MAX_ATTEMPTS` (default `10`) caps checks for that Hijri month, and `RSS_RETRY_INTERVAL_MINUTES` (default `15`) spaces those attempts out. If no verified declaration is found, the bot notifies administrators and stops RSS polling for that month; it resumes for the next month's day 29. Manual `/admin_fetch` and `--check-now` requests do not bypass these limits.
+
+Before confirmation, `/date` and `/hijri` report that the date is awaiting verification rather than inventing a Hijri date. Administrator commands include `/admin_initcalendar`, `/admin_initstatus`, `/admin_retryinit`, `/admin_cancelinit`, `/admin_confirmcalendar 1448`, `/admin_candidates`, `/admin_users`, `/admin_user`, and `/admin_logs`.
 
 ## Telegram commands
 
@@ -46,10 +48,15 @@ Message copy can be overridden with `WORSHIP_REMINDER_<ID>_MESSAGE` (for example
 Surah Al-Kahf (Khaf) reminders run on Thursday at 19:30 and Friday at 17:20 in
 each user's configured timezone. These are local clock times, as selected for
 this deployment; the project does not currently calculate prayer times.
+Duha and Khaf reminders include an "I've done it" button. Completions are stored
+per Telegram user, reminder, and local date.
+
+Bot messages use Telegram HTML parse mode. Plain text is escaped before sending,
+and heading lines are bolded to keep dynamic content safe and readable.
 
 Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
 
-It starts checking after 22:00 Africa/Lagos on Hijri days 29 and 30, and continues when admin monitoring is enabled. White Days reminders run on anchor-derived Hijri days 13 and 14. SQLite delivery keys prevent duplicates after restarts.
+It starts checking after 22:00 Africa/Lagos on Hijri day 29. Admin monitoring does not bypass the day-29 restriction. White Days reminders run on anchor-derived Hijri days 13 and 14. SQLite delivery keys prevent duplicates after restarts.
 
 ## Tests
 

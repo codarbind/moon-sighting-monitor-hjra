@@ -55,6 +55,10 @@ class Database:
                     kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
                     chat_id INTEGER NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(kind, event_key, chat_id));
+                CREATE TABLE IF NOT EXISTS worship_reminder_completions(
+                    user_id INTEGER NOT NULL, reminder_id TEXT NOT NULL,
+                    local_date TEXT NOT NULL, completed_at TEXT NOT NULL,
+                    PRIMARY KEY(user_id, reminder_id, local_date));
                 CREATE TABLE IF NOT EXISTS processed_updates(
                     update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS activity(
@@ -439,6 +443,31 @@ class Database:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    def worship_reminder_was_sent(self, chat_id, reminder_id, local_date):
+        with self.lock:
+            return bool(self.conn.execute(
+                "SELECT 1 FROM deliveries WHERE kind=? AND event_key LIKE ? AND chat_id=?",
+                ("worship_reminder", f"{reminder_id}:{local_date}:%", chat_id),
+            ).fetchone())
+
+    def record_reminder_completion(self, user_id, reminder_id, local_date):
+        with self.lock, self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO worship_reminder_completions
+                (user_id,reminder_id,local_date,completed_at) VALUES(?,?,?,?)
+                ON CONFLICT(user_id,reminder_id,local_date) DO NOTHING""",
+                (user_id, reminder_id, local_date, self.now()),
+            )
+            return cursor.rowcount == 1
+
+    def reminder_completion_exists(self, user_id, reminder_id, local_date):
+        with self.lock:
+            return bool(self.conn.execute(
+                """SELECT 1 FROM worship_reminder_completions
+                WHERE user_id=? AND reminder_id=? AND local_date=?""",
+                (user_id, reminder_id, local_date),
+            ).fetchone())
 
     def release_delivery(self, kind, event, chat_id):
         with self.lock, self.conn:

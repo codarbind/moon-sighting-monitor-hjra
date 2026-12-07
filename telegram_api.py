@@ -1,8 +1,21 @@
 """Telegram Bot API client using the standard library."""
+from html import escape
 import json
 import time
 import urllib.error
 import urllib.request
+
+
+def _html_message(text):
+    """Escape plain-text messages and bold standalone heading lines."""
+    lines = str(text).splitlines()
+    if len(lines) > 1 and lines[0].strip() and not lines[1].strip():
+        lines[0] = f"<b>{escape(lines[0], quote=False)}</b>"
+    else:
+        lines = [escape(line, quote=False) for line in lines]
+    if len(lines) > 1 and lines[0].startswith("<b>"):
+        lines[1:] = [escape(line, quote=False) for line in lines[1:]]
+    return "\n".join(lines)
 
 
 class Telegram:
@@ -43,7 +56,12 @@ class Telegram:
         raise RuntimeError(f"Telegram {method} failed")
 
     def send(self, chat, text, reply_markup=None):
-        data = {"chat_id": chat, "text": text, "disable_web_page_preview": True}
+        data = {
+            "chat_id": chat,
+            "text": _html_message(text),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
         if reply_markup is not None:
             data["reply_markup"] = reply_markup
         return self._call("sendMessage", data)

@@ -66,7 +66,9 @@ def main() -> int:
     load_simple_env(BASE_DIR / ".env")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
-    parser.add_argument("--check-now", action="store_true")
+    parser.add_argument(
+        "--check-now", action="store_true",
+        help="request an RSS check (only runs on Hijri day 29)")
     parser.add_argument("--set-anchor", nargs=2, metavar=("MONTH", "YYYY-MM-DD"))
     parser.add_argument("--setup-webhook", action="store_true")
     parser.add_argument("--webhook-status", action="store_true")

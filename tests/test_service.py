@@ -16,6 +16,7 @@ from storage import Database
 from web import ApplicationServer, make_handler
 from service import MonitorService
 from postgres_database import _PostgresConnection
+from telegram_api import Telegram
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
 
@@ -117,7 +118,7 @@ class Tests(unittest.TestCase):
   os.environ["CALENDAR_AUTO_INITIALIZE"]="true"
   service=MonitorService(db=self.db)
   response=service.command(10,"/date",False)
-  self.assertIn("currently being verified",response)
+  self.assertIn("awaiting verification",response)
   row=self.db.initialization_status()
   self.assertIsNotNone(row)
   same=service.initialize_calendar()
@@ -134,6 +135,53 @@ class Tests(unittest.TestCase):
   self.assertTrue(service.cancel_calendar_initialization())
   row=self.db.initialization_status()
   self.assertEqual(row["status"],"CANCELLED")
+
+ def test_calendar_initialization_only_fetches_when_hijri_day_is_29(self):
+  with patch.dict(os.environ,{"HIJRI_DAY":"28","CALENDAR_INIT_MAX_RETRIES":"2"}):
+   service=MonitorService(db=self.db)
+   with patch.object(service.calendar,"current",return_value=None), \
+    patch("service.fetch_recent_tweets",return_value=[]) as fetch:
+    service.run_calendar_initialization(force=True)
+    fetch.assert_not_called()
+    with patch.dict(os.environ,{"HIJRI_DAY":"29"}):
+     service.run_calendar_initialization(force=True)
+    fetch.assert_called_once()
+
+ def test_declaration_rss_is_limited_to_day_29_and_stops_after_retry_limit(self):
+  with patch.dict(os.environ,{"RSS_MAX_ATTEMPTS":"2","RSS_RETRY_INTERVAL_MINUTES":"15",
+   "TELEGRAM_ADMIN_IDS":"900"}):
+   service=MonitorService(db=self.db)
+   current={"day":29,"valid":True,"month":"Shaban","year":1448,
+    "start_date":"2026-12-07"}
+   with patch.object(service.calendar,"current",return_value=current), \
+    patch("service.fetch_recent_tweets",return_value=[]) as fetch, \
+    patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+    service.check_declarations()
+    service.check_declarations()
+    self.assertEqual(fetch.call_count,1)
+    state_key=service._rss_attempt_state_key(current)
+    self.db.set_state(state_key+":next_retry_at","2000-01-01T00:00:00+00:00")
+    service.check_declarations()
+    service.check_declarations()
+   self.assertEqual(fetch.call_count,2)
+   send.assert_called_once()
+   self.assertEqual(self.db.get_state(state_key+":status"),"EXHAUSTED")
+   self.assertEqual(self.db.get_state(state_key+":attempts"),"2")
+   self.db.set_state("monitoring","1")
+   for day in (28,30):
+    with patch.object(service.calendar,"current",return_value={**current,"day":day}), \
+     patch("service.fetch_recent_tweets") as fetch:
+     service.check_declarations()
+    fetch.assert_not_called()
+
+ def test_telegram_messages_use_safe_html_parse_mode(self):
+  telegram=Telegram("test")
+  with patch.object(telegram,"_call",return_value={"ok":True}) as call:
+   telegram.send(10,"Title\n\nBody with <value> & details")
+  payload=call.call_args.args[1]
+  self.assertEqual(payload["parse_mode"],"HTML")
+  self.assertIn("<b>Title</b>",payload["text"])
+  self.assertIn("Body with &lt;value&gt; &amp; details",payload["text"])
 
  def test_worship_reminders_respect_schedule_preferences_and_idempotency(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
@@ -314,6 +362,27 @@ class Tests(unittest.TestCase):
    service.worship_reminders(now)
   self.assertEqual(send.call_count,1)
   self.assertIn("preparation for Friday",send.call_args.args[1])
+
+ def test_duha_completion_button_records_confirmation_for_user(self):
+  os.environ["TELEGRAM_BOT_TOKEN"]="test"
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"worship_reminders",1)
+  self.db.set_user(10,"duha_tahajjud_reminders",1)
+  now=datetime(2026,12,7,10,1,tzinfo=ZoneInfo("UTC"))
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   service.worship_reminders(now)
+  markup=send.call_args.args[2]
+  self.assertEqual(
+   markup["inline_keyboard"][0][0]["callback_data"],
+   "done:duha_late:2026-12-07")
+  update={"update_id":1201,"callback_query":{"id":"done-1",
+   "data":"done:duha_late:2026-12-07",
+   "message":{"chat":{"id":10,"type":"private"}},"from":{"id":20}}}
+  with patch.object(service.telegram,"answer_callback_query") as answer:
+   self.assertTrue(service.handle_webhook_update(update))
+  answer.assert_called_once_with("done-1","Your completion has been recorded.")
+  self.assertTrue(self.db.reminder_completion_exists(20,"duha_late","2026-12-07"))
 
  def test_health_endpoint_returns_200_json(self):
   server=ApplicationServer(("127.0.0.1",0),make_handler(None,"/webhook",None))

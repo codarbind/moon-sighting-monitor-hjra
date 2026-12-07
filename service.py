@@ -35,6 +35,7 @@ SETTING_LABELS = (
     ("Khaf Friday", "khaf_friday_reminders"),
 )
 SETTING_NAMES = {field: label for label, field in SETTING_LABELS}
+CONFIRMABLE_REMINDERS = {"duha_early", "duha_late", "khaf_thursday", "khaf_friday"}
 
 
 class MonitorService:
@@ -46,11 +47,14 @@ class MonitorService:
         self.admins = {value.strip() for value in ids.split(",") if value.strip()}
         self._ensure_calendar_initialization()
 
-    def _send_once(self, kind, event, chat, text):
+    def _send_once(self, kind, event, chat, text, reply_markup=None):
         if not self.db.claim_delivery(kind, event, chat):
             return False
         try:
-            self.telegram.send(chat, text)
+            if reply_markup is None:
+                self.telegram.send(chat, text)
+            else:
+                self.telegram.send(chat, text, reply_markup)
             self.db.log_event("INFO", "telegram", "notification_dispatch",
                               result="SENT", message=f"{kind}:{event} chat={chat}")
             return True
@@ -226,15 +230,19 @@ class MonitorService:
         return row["status"]
 
     def run_calendar_initialization(self, force=False):
+        current = self.calendar.current()
         if not force:
-            current = self.calendar.current()
             if current and current["valid"]:
                 return
+        if not self._is_hijri_day_29(current):
+            return
         row = self.db.initialization_status()
         if not row:
             self.initialize_calendar()
             row = self.db.initialization_status()
-        if row["status"] in {"CONFIRMED", "CANCELLED", "FAILED_RETRY_LIMIT"} and not force:
+        if row["status"] in {
+            "CONFIRMED", "CANCELLED", "FAILED_RETRY_LIMIT", "NEEDS_ADMIN_REVIEW",
+        } and not force:
             return
         if not force and row["next_retry_at"]:
             try:
@@ -257,7 +265,8 @@ class MonitorService:
             self.db.log_event("ERROR", "calendar", "retry_exhausted",
                               row["initialization_id"], attempt_number=attempt - 1,
                               result=status)
-            self._notify_initialization_admin("Calendar initialization retry limit reached.")
+            self._notify_admins(
+                "Calendar initialization retry limit reached; RSS polling has stopped.")
             return
 
         started = time.monotonic()
@@ -384,7 +393,7 @@ class MonitorService:
                     row["initialization_id"], status="NEEDS_ADMIN_REVIEW",
                     administrator_review_status="PENDING",
                     failure_reason="Gregorian first day could not be established")
-                self._notify_initialization_admin(
+                self._notify_admins(
                     f"Candidate {post_id} needs administrator confirmation.")
                 return
 
@@ -402,7 +411,7 @@ class MonitorService:
                     administrator_review_status="PENDING",
                     failure_reason="Hijri year could not be established safely",
                     verification_response=response_json)
-                self._notify_initialization_admin(
+                self._notify_admins(
                     f"Candidate {post_id} establishes a date pair but needs the Hijri year confirmed.")
                 self.db.set_state("pending_initialization_confirmation", json.dumps({
                     "initialization_id": row["initialization_id"], "post_id": post_id,
@@ -427,7 +436,7 @@ class MonitorService:
                               row["initialization_id"], candidate_post_id=post_id,
                               attempt_number=attempt, result="CONFIRMED",
                               message=final_pair)
-            self._notify_initialization_admin(
+            self._notify_admins(
                 f"Calendar initialization confirmed: {final_pair}")
             return
 
@@ -449,7 +458,9 @@ class MonitorService:
         if status == "FAILED_RETRY_LIMIT":
             self.db.update_initialization(
                 row["initialization_id"], completion_at=datetime.now(LAGOS).isoformat())
-            self._notify_initialization_admin("Calendar initialization retry limit reached.")
+            self._notify_admins(
+                "No usable official declaration was found after "
+                f"{attempt} RSS attempts; calendar initialization has stopped.")
 
     def _parse_publication_date(self, value):
         if not value:
@@ -463,7 +474,7 @@ class MonitorService:
         except Exception:
             return None
 
-    def _notify_initialization_admin(self, text):
+    def _notify_admins(self, text):
         for admin in self.admins:
             try:
                 self.telegram.send(int(admin), text)
@@ -472,12 +483,88 @@ class MonitorService:
                                   result="FAILED", error_code="TELEGRAM_ERROR",
                                   message=str(exc))
 
+    def _is_hijri_day_29(self, current=None):
+        if current is None:
+            current = self.calendar.current()
+        if current is not None:
+            return bool(current["valid"] and current["day"] == 29)
+        configured_day = os.getenv("HIJRI_DAY")
+        if configured_day is None:
+            return False
+        try:
+            day = int(configured_day)
+        except ValueError:
+            LOG.error("HIJRI_DAY must be an integer from 1 to 30")
+            return False
+        if not 1 <= day <= 30:
+            LOG.error("HIJRI_DAY must be an integer from 1 to 30")
+            return False
+        return day == 29
+
+    def _rss_attempt_state_key(self, current):
+        return "declaration_rss:" + ":".join(
+            (str(current["year"]), current["month"], current["start_date"]))
+
+    def _notify_rss_retry_exhausted(self, current, state_key, attempts):
+        message = (
+            f"No verified official moon-sighting declaration was found after {attempts} "
+            f"RSS attempts for {current['month']} {current['year']} AH. "
+            "RSS polling has stopped for this Hijri month."
+        )
+        event = state_key[len("declaration_rss:"):]
+        for admin in self.admins:
+            try:
+                self._send_once("rss_retry_alert", event, int(admin), message)
+            except ValueError as exc:
+                self.db.log_event(
+                    "ERROR", "telegram", "notification_dispatch",
+                    result="FAILED", error_code="INVALID_ADMIN_ID", message=str(exc))
+
+    def _finish_rss_attempt(self, current, state_key, attempts, max_attempts):
+        if attempts >= max_attempts:
+            self.db.set_state(state_key + ":status", "EXHAUSTED")
+            self.db.log_event(
+                "ERROR", "rss", "retry_exhausted",
+                attempt_number=attempts, result="EXHAUSTED",
+                message=f"No declaration found for {current['month']} {current['year']} AH.",
+            )
+            self._notify_rss_retry_exhausted(current, state_key, attempts)
+            return
+        retry_minutes = max(1, int(os.getenv("RSS_RETRY_INTERVAL_MINUTES", "15")))
+        next_retry = datetime.now(LAGOS) + timedelta(minutes=retry_minutes)
+        self.db.set_state(state_key + ":next_retry_at", next_retry.isoformat())
+
     def check_declarations(self, force=False):
+        if force:
+            LOG.info("Manual RSS check requested; day-29 and retry limits remain enforced.")
         current = self.calendar.current()
-        if not current or not current["valid"]:
+        if not current or not current["valid"] or current["day"] != 29:
             return
-        if not force and current["day"] not in (29, 30) and self.db.get_state("monitoring") != "1":
+        state_key = self._rss_attempt_state_key(current)
+        status = self.db.get_state(state_key + ":status")
+        if status == "EXHAUSTED":
+            attempts = int(self.db.get_state(state_key + ":attempts") or "0")
+            self._notify_rss_retry_exhausted(current, state_key, attempts)
             return
+        if status == "FOUND":
+            return
+        attempts = int(self.db.get_state(state_key + ":attempts") or "0")
+        max_attempts = max(1, int(os.getenv("RSS_MAX_ATTEMPTS", "10")))
+        retry_at = self.db.get_state(state_key + ":next_retry_at")
+        if retry_at:
+            try:
+                next_retry = datetime.fromisoformat(retry_at)
+                if next_retry.tzinfo is None:
+                    next_retry = next_retry.replace(tzinfo=LAGOS)
+                if datetime.now(LAGOS) < next_retry:
+                    return
+            except ValueError:
+                LOG.warning("Invalid RSS retry time for %s: %s", state_key, retry_at)
+        if attempts >= max_attempts:
+            self._finish_rss_attempt(current, state_key, attempts, max_attempts)
+            return
+        attempts += 1
+        self.db.set_state(state_key + ":attempts", str(attempts))
 
         expected = self.calendar.expected_next()
         url = os.getenv(
@@ -490,6 +577,7 @@ class MonitorService:
             self.db.set_state("last_rss_fetch", datetime.now(LAGOS).isoformat())
         except Exception as exc:
             self.db.log("ERROR", f"RSS: {exc}")
+            self._finish_rss_attempt(current, state_key, attempts, max_attempts)
             return
 
         for post in posts:
@@ -522,6 +610,7 @@ class MonitorService:
             if not first and verified.get("first_day_is_tomorrow"):
                 first = (datetime.now(LAGOS).date() + timedelta(days=1)).isoformat()
             self.db.save_declaration(post["id"], expected["name"], first, verified)
+            self.db.set_state(state_key + ":status", "FOUND")
             self.db.set_state("last_declaration_detected", datetime.now(LAGOS).isoformat())
             msg = (
                 "Official moon-sighting declaration\n\n"
@@ -560,6 +649,7 @@ class MonitorService:
                         + f"{expected['name']} 1448 {first or 'YYYY-MM-DD'}",
                     )
             return
+        self._finish_rss_attempt(current, state_key, attempts, max_attempts)
 
     def reminders(self):
         current = self.calendar.current()
@@ -616,7 +706,30 @@ class MonitorService:
                 if not user[enabled]:
                     continue
                 event = f"{reminder_id}:{local_now.date().isoformat()}:{local_now.tzinfo.key}"
-                self._send_once("worship_reminder", event, user["chat_id"], text)
+                reply_markup = None
+                if reminder_id in CONFIRMABLE_REMINDERS:
+                    reply_markup = {"inline_keyboard": [[{
+                        "text": "I've done it",
+                        "callback_data": (
+                            f"done:{reminder_id}:{local_now.date().isoformat()}"
+                        ),
+                    }]]}
+                self._send_once(
+                    "worship_reminder", event, user["chat_id"], text, reply_markup)
+
+    def _record_reminder_completion(self, chat, user_id, data):
+        parts = data.split(":")
+        if len(parts) != 3 or parts[0] != "done" or parts[1] not in CONFIRMABLE_REMINDERS:
+            return "This reminder confirmation is invalid."
+        try:
+            reminder_date = date.fromisoformat(parts[2]).isoformat()
+        except ValueError:
+            return "This reminder confirmation is invalid."
+        if not self.db.worship_reminder_was_sent(chat, parts[1], reminder_date):
+            return "This reminder was not found or is no longer available."
+        if self.db.record_reminder_completion(user_id, parts[1], reminder_date):
+            return "Your completion has been recorded."
+        return "Your completion was already recorded."
 
     def daily_broadcasts(self):
         now = datetime.now(LAGOS)
@@ -653,15 +766,26 @@ class MonitorService:
                 message = callback.get("message") or {}
                 chat = message.get("chat", {}).get("id")
                 uid = (callback.get("from") or {}).get("id")
+                data = callback.get("data", "")
+                if data.startswith("done:"):
+                    response = (
+                        self._record_reminder_completion(chat, uid, data)
+                        if chat and uid else "This reminder confirmation is invalid."
+                    )
+                    try:
+                        self.telegram.answer_callback_query(callback["id"], response)
+                    except Exception as exc:
+                        self.db.log("ERROR", str(exc))
+                    continue
                 if chat and uid:
                     self.db.register_telegram_update(update)
                     response = self.command(
-                        chat, callback.get("data", ""), str(uid) in self.admins)
+                        chat, data, str(uid) in self.admins)
                     if response:
                         try:
                             self.telegram.send(
                                 chat, response,
-                                self._reply_markup(chat, callback.get("data", "")))
+                                self._reply_markup(chat, data))
                         except Exception as exc:
                             self.db.log("ERROR", str(exc))
                 try:
@@ -700,6 +824,16 @@ class MonitorService:
             chat = message.get("chat", {}).get("id")
             uid = (callback.get("from") or {}).get("id")
             data = callback.get("data", "")
+            if data.startswith("done:"):
+                response = (
+                    self._record_reminder_completion(chat, uid, data)
+                    if chat and uid else "This reminder confirmation is invalid."
+                )
+                try:
+                    self.telegram.answer_callback_query(callback["id"], response)
+                except Exception as exc:
+                    self.db.log("ERROR", str(exc))
+                return True
             if chat and uid:
                 self.db.upsert_user(chat, uid)
                 response = self.command(chat, data, str(uid) in self.admins)
@@ -852,9 +986,10 @@ class MonitorService:
                         "The Gregorian date is available, but an official Hijri date has not yet been established."
                     )
                 return (
-                    "Today's Hijri date is currently being verified.\n\n"
-                    "The bot is checking the official moon-sighting announcements to establish "
-                    "a reliable Hijri-Gregorian date.\nPlease check again shortly."
+                    "Today's Hijri date is awaiting verification.\n\n"
+                    "The official RSS feed is checked only on Hijri day 29. "
+                    "Without a confirmed calendar anchor, automatic checks require "
+                    "the administrator to set HIJRI_DAY=29."
                 )
             if not current["valid"]:
                 return (
@@ -1052,7 +1187,7 @@ class MonitorService:
             return "Monitoring disabled."
         if cmd == "/admin_fetch":
             self.check_declarations(True)
-            return "Timeline fetch completed."
+            return "RSS check request processed. RSS is checked only on Hijri day 29."
         if cmd == "/admin_initcalendar":
             initialization_id = self.initialize_calendar(restart=True)
             self.run_calendar_initialization(force=True)

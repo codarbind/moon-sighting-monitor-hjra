@@ -160,6 +160,10 @@ class PostgresDatabase(Database):
                     kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
                     chat_id BIGINT NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(kind, event_key, chat_id));
+                CREATE TABLE IF NOT EXISTS worship_reminder_completions(
+                    user_id BIGINT NOT NULL, reminder_id TEXT NOT NULL,
+                    local_date TEXT NOT NULL, completed_at TEXT NOT NULL,
+                    PRIMARY KEY(user_id, reminder_id, local_date));
                 CREATE TABLE IF NOT EXISTS processed_updates(
                     update_id BIGINT PRIMARY KEY, received_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS activity(
