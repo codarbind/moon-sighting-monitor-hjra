@@ -213,6 +213,8 @@ class PostgresDatabase(Database):
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?) "
                 "ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute("SET lock_timeout = '5s'")
+
 
     def claim_delivery(self, kind, event, chat_id):
         with self.lock:
