@@ -1,18 +1,168 @@
 """HTTP webhook and health server."""
 from __future__ import annotations
 
+import base64
+import binascii
+import hmac
 import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = logging.getLogger(__name__)
 
+ADMIN_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daily notifications | Moon Monitor</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #17231d;
+      background: #f3f6f4; }
+    body { margin: 0 auto; max-width: 1180px; padding: 2rem 1rem; }
+    h1 { margin-bottom: .25rem; } .muted { color: #59665f; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr));
+      gap: .75rem; margin: 1.5rem 0 2rem; }
+    .card, section { background: white; border: 1px solid #dce5df; border-radius: .6rem;
+      padding: 1rem; }
+    .card strong { display: block; font-size: 1.6rem; }
+    section { margin: 1rem 0; overflow-x: auto; }
+    table { border-collapse: collapse; min-width: 650px; width: 100%; }
+    th, td { border-bottom: 1px solid #e8ede9; padding: .65rem; text-align: left; }
+    th { color: #45554b; font-size: .85rem; }
+    .status { border-radius: 1rem; display: inline-block; padding: .15rem .55rem;
+      background: #edf1ef; text-transform: capitalize; }
+    .status-sent { background: #e2f5e9; color: #176637; }
+    .status-failed { background: #ffebeb; color: #9c2525; }
+    .status-skipped { background: #fff3d8; color: #76520d; }
+    .state { padding: 1rem; text-align: center; }
+    .error { color: #9c2525; } [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Daily reminders &amp; notifications</h1>
+    <div id="day" class="muted">Loading today's schedule…</div>
+    <div id="updated" class="muted" aria-live="polite"></div>
+  </header>
+  <div id="loading" class="state" role="status">Loading today's notifications…</div>
+  <div id="error" class="state error" role="alert" hidden></div>
+  <main id="dashboard" hidden>
+    <div id="statistics" class="cards"></div>
+    <section>
+      <h2>Upcoming</h2>
+      <div id="upcoming-empty" class="state muted" hidden>No upcoming notifications today.</div>
+      <table id="upcoming-table">
+        <thead><tr><th>Type</th><th>Scheduled</th><th>Recipient</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Dispatch history</h2>
+      <div id="history-empty" class="state muted" hidden>No notifications have been dispatched today.</div>
+      <table id="history-table">
+        <thead><tr><th>Type</th><th>Scheduled</th><th>Dispatched</th>
+          <th>Recipient</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+    <p class="muted">“Sent” means Telegram accepted the message; Telegram does not provide
+      recipient delivery/read receipts to this application.</p>
+  </main>
+  <script>
+    const labels = [
+      ["total_scheduled", "Scheduled"],
+      ["successfully_sent", "Sent successfully"],
+      ["pending", "Pending / upcoming"],
+      ["failed", "Failed"],
+      ["skipped", "Skipped"],
+      ["intended_recipients", "Intended recipients"]
+    ];
+    function statusCell(value) {
+      const span = document.createElement("span");
+      span.className = "status status-" + value;
+      span.textContent = value === "pending" ? "In progress" : value;
+      return span;
+    }
+    function addRow(body, cells, status) {
+      const row = body.insertRow();
+      cells.forEach(value => {
+        const cell = row.insertCell();
+        if (value && value.nodeType) cell.appendChild(value);
+        else cell.textContent = value || "—";
+      });
+      if (status) row.cells[row.cells.length - 1].appendChild(statusCell(status));
+    }
+    function fillRows(tableId, emptyId, rows, history) {
+      const table = document.getElementById(tableId);
+      const body = table.tBodies[0];
+      body.replaceChildren();
+      document.getElementById(emptyId).hidden = rows.length !== 0;
+      table.hidden = rows.length === 0;
+      rows.forEach(item => {
+        const cells = history
+          ? [item.type, item.scheduled_time, item.dispatch_time,
+             item.recipient, null]
+          : [item.type, item.scheduled_time, item.recipient, null];
+        addRow(body, cells, item.status);
+      });
+    }
+    async function refresh() {
+      document.getElementById("loading").hidden = false;
+      document.getElementById("error").hidden = true;
+      try {
+        const response = await fetch("/admin/api/reminders/today",
+          {cache: "no-store", credentials: "same-origin"});
+        if (!response.ok) throw new Error("Dashboard request failed (" + response.status + ").");
+        const report = await response.json();
+        document.getElementById("day").textContent =
+          report.date + " · " + report.timezone;
+        const cards = document.getElementById("statistics");
+        cards.replaceChildren();
+        labels.forEach(([key, title]) => {
+          const card = document.createElement("div");
+          card.className = "card";
+          const value = document.createElement("strong");
+          value.textContent = report.statistics[key];
+          const caption = document.createElement("span");
+          caption.textContent = title;
+          card.append(value, caption);
+          cards.appendChild(card);
+        });
+        const rate = document.createElement("div");
+        rate.className = "card";
+        const rateValue = document.createElement("strong");
+        rateValue.textContent = report.statistics.successful_dispatch_rate === null
+          ? "—" : (report.statistics.successful_dispatch_rate * 100).toFixed(1) + "%";
+        const rateLabel = document.createElement("span");
+        rateLabel.textContent = "Successful dispatch rate";
+        rate.append(rateValue, rateLabel);
+        cards.appendChild(rate);
+        fillRows("upcoming-table", "upcoming-empty", report.upcoming, false);
+        fillRows("history-table", "history-empty", report.history, true);
+        document.getElementById("updated").textContent =
+          "Updated " + new Date(report.updated_at).toLocaleTimeString();
+        document.getElementById("dashboard").hidden = false;
+      } catch (error) {
+        document.getElementById("error").textContent =
+          error.message + " The dashboard will retry automatically.";
+        document.getElementById("error").hidden = false;
+      } finally {
+        document.getElementById("loading").hidden = true;
+      }
+    }
+    refresh();
+    window.setInterval(refresh, 15000);
+  </script>
+</body>
+</html>"""
+
 
 class ApplicationServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def make_handler(service, webhook_path, webhook_secret):
+def make_handler(service, webhook_path, webhook_secret, admin_dashboard_token=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             LOG.info("HTTP %s", fmt % args)
@@ -22,11 +172,67 @@ def make_handler(service, webhook_path, webhook_secret):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
+        def send_html(self, status, content):
+            body = content.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src 'self'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def authorize_dashboard(self):
+            if not admin_dashboard_token:
+                self.send_json(503, {"error": "admin dashboard authentication is not configured"})
+                return False
+            authorization = self.headers.get("Authorization", "")
+            scheme, _, encoded = authorization.partition(" ")
+            try:
+                credentials = base64.b64decode(encoded, validate=True).decode("utf-8")
+                username, separator, password = credentials.partition(":")
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                username, separator, password = "", "", ""
+            if (
+                scheme.lower() == "basic"
+                and separator
+                and hmac.compare_digest(username.encode("utf-8"), b"admin")
+                and hmac.compare_digest(
+                    password.encode("utf-8"), admin_dashboard_token.encode("utf-8"))
+            ):
+                return True
+            self.send_response(401)
+            self.send_header(
+                "WWW-Authenticate", 'Basic realm="Moon Monitor Admin", charset="UTF-8"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+
         def do_GET(self):
-            if self.path.split("?", 1)[0] == "/health":
+            path = self.path.split("?", 1)[0]
+            if path in {"/admin/reminders", "/admin/api/reminders/today"}:
+                if not self.authorize_dashboard():
+                    return
+                if path == "/admin/reminders":
+                    self.send_html(200, ADMIN_DASHBOARD_HTML)
+                    return
+                try:
+                    self.send_json(200, service.daily_notification_report())
+                except Exception:
+                    LOG.exception("Unable to load daily notification dashboard")
+                    self.send_json(500, {"error": "unable to load today's notifications"})
+                return
+            if path == "/health":
                 self.send_json(200, {"status": "ok"})
                 return
             self.send_json(404, {"error": "not found"})

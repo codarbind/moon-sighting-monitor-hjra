@@ -6,19 +6,20 @@ import os
 import re
 import time
 import uuid
-from datetime import date
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from hijri_calendar import HijriCalendar, MAGHRIB_TIME
+from hijri_calendar import (
+    HijriCalendar, ISLAMIC_DAY_NOTIFICATION_TIME, MAGHRIB_TIME,
+)
 from moon_rss import fetch_recent_tweets
 from moon_scoring import score_tweet
 from moon_verifier import verify_tweet
 from moon_months import get_next_month
 from storage import Database
 from telegram_api import Telegram
-from worship_reminders import due_reminders
+from worship_reminders import REMINDERS, due_reminders, scheduled_reminders
 
 LAGOS = ZoneInfo("Africa/Lagos")
 LOG = logging.getLogger(__name__)
@@ -45,9 +46,18 @@ class MonitorService:
         self.telegram = Telegram(os.getenv("TELEGRAM_BOT_TOKEN", ""))
         ids = os.getenv("TELEGRAM_ADMIN_IDS", "") or os.getenv("TELEGRAM_ADMIN_ID", "")
         self.admins = {value.strip() for value in ids.split(",") if value.strip()}
+        self._schedule_sync_key = None
         self._ensure_calendar_initialization()
 
-    def _send_once(self, kind, event, chat, text, reply_markup=None):
+    def _send_once(self, kind, event, chat, text, reply_markup=None,
+                   scheduled_at=None, recipient=""):
+        if not recipient:
+            user = self.db.user(chat)
+            recipient = (
+                user["display_name"] or (
+                    f"@{user['username']}" if user["username"] else f"Chat {chat}"
+                )
+            ) if user else f"Chat {chat}"
         if kind in {"reminder", "worship_reminder", "islamic_new_day"}:
             rows = list((reply_markup or {}).get("inline_keyboard", []))
             rows.append([{
@@ -55,24 +65,211 @@ class MonitorService:
                 "callback_data": "quran_read",
             }])
             reply_markup = {"inline_keyboard": rows}
-        if not self.db.claim_delivery(kind, event, chat):
+        if not self.db.claim_delivery(
+                kind, event, chat, scheduled_at=scheduled_at, recipient=recipient):
             return False
         try:
             if reply_markup is None:
                 self.telegram.send(chat, text)
             else:
                 self.telegram.send(chat, text, reply_markup)
-            self.db.log_event("INFO", "telegram", "notification_dispatch",
-                              result="SENT", message=f"{kind}:{event} chat={chat}")
-            return True
         except Exception as exc:
-            self.db.release_delivery(kind, event, chat)
+            self.db.update_delivery_status(
+                kind, event, chat, "failed", error_code="TELEGRAM_ERROR")
             self.db.log("ERROR", str(exc))
             self.db.log_event("ERROR", "telegram", "notification_dispatch",
                               result="FAILED", error_code="TELEGRAM_ERROR",
                               message=f"{kind}:{event} chat={chat}: {exc}")
             LOG.warning("Telegram delivery: %s", exc)
             return False
+        self.db.update_delivery_status(kind, event, chat, "sent")
+        self.db.log_event("INFO", "telegram", "notification_dispatch",
+                          result="SENT", message=f"{kind}:{event} chat={chat}")
+        return True
+
+    @staticmethod
+    def _dashboard_recipient(user):
+        return (
+            user["display_name"] or (
+                f"@{user['username']}" if user["username"] else f"Chat {user['chat_id']}"
+            )
+        )
+
+    def _sync_daily_notification_schedule(self, now):
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        dashboard_timezone = ZoneInfo(os.getenv("TIMEZONE", "Africa/Lagos"))
+        today = now.astimezone(dashboard_timezone).date()
+        sync_key = (today, int(now.timestamp() // 15))
+        if sync_key == self._schedule_sync_key:
+            return
+        start = datetime.combine(today, datetime_time.min, dashboard_timezone)
+        end = datetime.combine(today + timedelta(days=1), datetime_time.min, dashboard_timezone)
+        start_utc, end_utc = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        active = set()
+        scheduled_rows = []
+        current_utc = now.astimezone(timezone.utc)
+
+        def schedule(kind, event, user, scheduled_local, expires_after):
+            scheduled_utc = scheduled_local.astimezone(timezone.utc)
+            if not start_utc <= scheduled_utc < end_utc:
+                return
+            scheduled_rows.append((
+                kind, event, user["chat_id"], scheduled_utc.isoformat(),
+                self._dashboard_recipient(user)))
+            if current_utc <= scheduled_utc + expires_after:
+                active.add((kind, event, user["chat_id"]))
+
+        users = self.db.all_users()
+        local_dates = tuple(today + timedelta(days=offset) for offset in (-1, 0, 1))
+        category_preferences = {
+            "fasting": "sunnah_fasting_reminders",
+            "prayer": "prayer_reminders",
+            "special": "duha_tahajjud_reminders",
+            "khaf_thursday": "khaf_thursday_reminders",
+            "khaf_friday": "khaf_friday_reminders",
+        }
+        for user in users:
+            user_timezone = self._user_timezone(user)
+            for local_date in local_dates:
+                for reminder_id, category, scheduled_local, _ in scheduled_reminders(
+                        local_date, user_timezone):
+                    if category == "daily_hijri":
+                        if not user["daily_hijri"]:
+                            continue
+                    else:
+                        preference = category_preferences[category]
+                        if not user["worship_reminders"] or not user[preference]:
+                            continue
+                    if category == "daily_hijri":
+                        current = self.calendar.current(scheduled_local, user_timezone)
+                        if not current or not current["valid"]:
+                            continue
+                        event = f"{current['today']}:{user_timezone.key}"
+                        kind = "islamic_new_day"
+                    else:
+                        event = f"{reminder_id}:{local_date.isoformat()}:{user_timezone.key}"
+                        kind = "worship_reminder"
+                    grace = max(
+                        0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
+                    schedule(
+                        kind, event, user, scheduled_local,
+                        timedelta(seconds=grace))
+
+        for local_date in local_dates:
+            lagos_midnight = datetime.combine(
+                local_date, datetime_time.min, LAGOS)
+            white_days_at = lagos_midnight.replace(
+                hour=MAGHRIB_TIME.hour, minute=MAGHRIB_TIME.minute)
+            white_day = self.calendar.current(white_days_at, LAGOS)
+            if white_day and white_day["valid"] and white_day["day"] in (13, 14):
+                day = white_day["day"]
+                event = f"{white_day['month']}:{white_day['start_date']}:{day}"
+                for user in users:
+                    selected_days = user["reminder_days"].split(",")
+                    if user["fasting_reminders"] and str(day) in selected_days:
+                        schedule(
+                            "reminder", event, user, white_days_at,
+                            timedelta(days=1))
+
+            broadcast_hour = int(os.getenv("DAILY_HIJRI_HOUR", "6"))
+            broadcast_at = lagos_midnight.replace(hour=broadcast_hour)
+            if start_utc <= broadcast_at.astimezone(timezone.utc) < end_utc:
+                if self.calendar.current(broadcast_at, LAGOS):
+                    for user in users:
+                        if user["daily_hijri"]:
+                            schedule(
+                                "daily_hijri", local_date.isoformat(), user, broadcast_at,
+                                timedelta(hours=1))
+
+        self.db.schedule_deliveries(scheduled_rows)
+        for row in self.db.daily_delivery_records(
+                start_utc.isoformat(), end_utc.isoformat()):
+            key = (row["kind"], row["event_key"], row["chat_id"])
+            if row["status"] == "scheduled" and key not in active:
+                self.db.skip_scheduled_delivery(*key)
+        self._schedule_sync_key = sync_key
+
+    @staticmethod
+    def _dashboard_time(value, timezone_info):
+        if not value:
+            return None
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone_info).strftime("%H:%M:%S")
+
+    @staticmethod
+    def _notification_label(kind, event):
+        if kind == "reminder":
+            return "White Days fasting"
+        if kind == "islamic_new_day":
+            return "New Islamic day"
+        if kind == "daily_hijri":
+            return "Daily Hijri update"
+        if kind == "worship_reminder":
+            reminder_id = event.split(":", 1)[0]
+            return reminder_id.replace("_", " ").title()
+        return kind.replace("_", " ").title()
+
+    def daily_notification_report(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        dashboard_timezone = ZoneInfo(os.getenv("TIMEZONE", "Africa/Lagos"))
+        local_now = now.astimezone(dashboard_timezone)
+        start = datetime.combine(
+            local_now.date(), datetime_time.min, dashboard_timezone)
+        end = datetime.combine(
+            local_now.date() + timedelta(days=1), datetime_time.min,
+            dashboard_timezone)
+        start_utc, end_utc = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        self._sync_daily_notification_schedule(now)
+        records = self.db.daily_delivery_records(
+            start_utc.isoformat(), end_utc.isoformat())
+        deliveries = []
+        for row in records:
+            scheduled_at = row["scheduled_at"] or None
+            deliveries.append({
+                "type": self._notification_label(row["kind"], row["event_key"]),
+                "scheduled_time": self._dashboard_time(
+                    scheduled_at, dashboard_timezone),
+                "dispatch_time": self._dashboard_time(
+                    row["sent_at"] or row["attempted_at"], dashboard_timezone),
+                "recipient": row["recipient"] or f"Chat {row['chat_id']}",
+                "status": row["status"],
+                "attempts": row["attempt_count"],
+                "error_code": row["error_code"],
+            })
+        sent = sum(row["status"] == "sent" for row in records)
+        failed = sum(row["status"] == "failed" for row in records)
+        pending = sum(row["status"] in {"scheduled", "pending"} for row in records)
+        skipped = sum(row["status"] == "skipped" for row in records)
+        attempted = sent + failed
+        return {
+            "date": local_now.date().isoformat(),
+            "timezone": dashboard_timezone.key,
+            "updated_at": local_now.isoformat(),
+            "statistics": {
+                "total_scheduled": len(records),
+                "successfully_sent": sent,
+                "pending": pending,
+                "failed": failed,
+                "skipped": skipped,
+                "intended_recipients": len({row["chat_id"] for row in records}),
+                "successful_dispatch_rate": (
+                    sent / attempted if attempted else None
+                ),
+            },
+            "upcoming": [
+                delivery for delivery in deliveries
+                if delivery["status"] in {"scheduled", "pending"}
+            ],
+            "history": [
+                delivery for delivery in deliveries
+                if delivery["status"] in {"sent", "failed", "skipped"}
+            ],
+        }
 
     def _settings_keyboard(self, chat):
         user = self.db.user(chat)
@@ -142,6 +339,29 @@ class MonitorService:
             "text": f"Turn {'Off' if enabled else 'On'} {label}",
             "callback_data": f"toggle:{field}:{0 if enabled else 1}",
         }]]}
+
+    def _welcome_message(self, chat):
+        timezone_info = self._user_timezone(self.db.user(chat))
+        local_now = datetime.now(timezone_info)
+        current = self.calendar.current(local_now, timezone_info)
+        if current and current["valid"]:
+            gregorian_date = date.fromisoformat(current["today"])
+            date_line = (
+                
+                f"Today's date: {current['day']} {current['month']} {current['year']} AH "
+                f"({gregorian_date:%A, %d %B %Y}) "
+            )
+        else:
+            date_line = f"Today's date: {local_now:%A, %d %B %Y}"
+        return (
+            "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\n"
+            "Welcome to the Hijri Calendar & Moon-Sighting Reminder Bot.\n\n"
+            f"{date_line}\n\n"
+            "Use /date for today's Islamic date, /subscribe for moon-sighting "
+            "alerts, /daily_on for daily updates, and /reminders_on for White Days "
+            "reminders. Use /worship_on for the daily worship reminders.\n\n/help displays all commands.\n\n"
+            "/privacy explains stored Telegram information."
+        )
 
     def _toggle_preference(self, chat, field, enabled):
         try:
@@ -672,8 +892,14 @@ class MonitorService:
             return
         self._finish_rss_attempt(current, state_key, attempts, max_attempts)
 
-    def reminders(self):
-        current = self.calendar.current()
+    def reminders(self, now=None):
+        now = now or datetime.now(LAGOS)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=LAGOS)
+        else:
+            now = now.astimezone(LAGOS)
+        self._sync_daily_notification_schedule(now)
+        current = self.calendar.current(now, LAGOS)
         if not current or current["day"] not in (13, 14):
             return
         day = current["day"]
@@ -692,7 +918,13 @@ class MonitorService:
             )
         for user in self.db.subscribers("reminder"):
             if str(day) in user["reminder_days"].split(","):
-                self._send_once("reminder", event, user["chat_id"], text)
+                scheduled_at = now.replace(
+                    hour=MAGHRIB_TIME.hour, minute=MAGHRIB_TIME.minute,
+                    second=0, microsecond=0)
+                self._send_once(
+                    "reminder", event, user["chat_id"], text,
+                    scheduled_at=scheduled_at.isoformat(),
+                    recipient=self._dashboard_recipient(user))
 
     @staticmethod
     def _user_timezone(user):
@@ -716,6 +948,7 @@ class MonitorService:
         now = now or datetime.now(ZoneInfo("UTC"))
         if now.tzinfo is None:
             now = now.replace(tzinfo=ZoneInfo("UTC"))
+        self._sync_daily_notification_schedule(now)
         grace = max(0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
         for user in self.db.subscribers("worship"):
             timezone = self._user_timezone(user)
@@ -741,8 +974,16 @@ class MonitorService:
                             f"done:{reminder_id}:{local_now.date().isoformat()}"
                         ),
                     }]]}
+                scheduled_time = next(
+                    reminder[2] for reminder in REMINDERS
+                    if reminder[0] == reminder_id)
+                scheduled_at = local_now.replace(
+                    hour=scheduled_time.hour, minute=scheduled_time.minute,
+                    second=0, microsecond=0)
                 self._send_once(
-                    "worship_reminder", event, user["chat_id"], text, reply_markup)
+                    "worship_reminder", event, user["chat_id"], text, reply_markup,
+                    scheduled_at=scheduled_at.isoformat(),
+                    recipient=self._dashboard_recipient(user))
 
         for user in self.db.subscribers("daily"):
             timezone = self._user_timezone(user)
@@ -766,7 +1007,12 @@ class MonitorService:
             )
             event = f"{current['today']}:{timezone.key}"
             self._send_once(
-                "islamic_new_day", event, user["chat_id"], text)
+                "islamic_new_day", event, user["chat_id"], text,
+                scheduled_at=local_now.replace(
+                    hour=ISLAMIC_DAY_NOTIFICATION_TIME.hour,
+                    minute=ISLAMIC_DAY_NOTIFICATION_TIME.minute,
+                    second=0, microsecond=0).isoformat(),
+                recipient=self._dashboard_recipient(user))
 
     def _record_reminder_completion(self, chat, user_id, data):
         parts = data.split(":")
@@ -799,7 +1045,12 @@ class MonitorService:
             "May Allah bless your day."
         )
         for user in self.db.subscribers("daily"):
-            self._send_once("daily_hijri", event, user["chat_id"], text)
+            scheduled_at = now.replace(
+                hour=hour, minute=0, second=0, microsecond=0)
+            self._send_once(
+                "daily_hijri", event, user["chat_id"], text,
+                scheduled_at=scheduled_at.isoformat(),
+                recipient=self._dashboard_recipient(user))
         self.db.set_state("last_daily_broadcast", now.isoformat())
 
     def handle_commands(self):
@@ -968,6 +1219,8 @@ class MonitorService:
     def _admin_manual(self):
         return (
             "Administrator Manual\n\n"
+            "NOTIFICATIONS\n"
+            "Open /admin/reminders in a browser to monitor today's scheduled notifications.\n\n"
             "MONITORING\n"
             "/admin_status\n"
             "/admin_monitor_on\n"
@@ -1009,14 +1262,7 @@ class MonitorService:
         cmd = raw.split()[0].split("@")[0].lower()
 
         if cmd == "/start":
-            return (
-                "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\n"
-                "Welcome to the Hijri Calendar & Moon-Sighting Reminder Bot.\n\n"
-                "Use /date for today's Islamic date, /subscribe for moon-sighting "
-                "alerts, /daily_on for daily updates, and /reminders_on for White Days "
-                "reminders. Use /worship_on for the daily worship reminders.\n\n/help displays all commands.\n\n"
-                "/privacy explains stored Telegram information."
-            )
+            return self._welcome_message(chat)
         if cmd == "/privacy":
             return os.getenv(
                 "PRIVACY_NOTICE",

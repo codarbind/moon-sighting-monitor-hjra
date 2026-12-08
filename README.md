@@ -1,6 +1,6 @@
 # Nigerian Moon-Sighting Monitor
 
-An always-running, standard-library Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. SQLite stores users, calendar anchors, posts, declarations, reminder completions, activity, and delivery idempotency keys.
+An always-running, standard-library Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. SQLite stores users, calendar anchors, posts, declarations, reminder completions, activity, and per-recipient notification delivery state.
 
 ## Setup
 
@@ -27,7 +27,9 @@ Users: `/start`, `/subscribe`, `/unsubscribe`, `/status`, `/reminders_on`, `/rem
 New users start with notification subscriptions and reminder preferences enabled.
 Existing users' saved preferences are preserved. `/settings` displays inline
 buttons for each preference; using a button saves the change and returns a button
-to reverse it.
+to reverse it. `/start` includes the current Gregorian date and, when the
+confirmed calendar is valid, the corresponding Hijri date in that user's
+timezone; the Hijri date follows the existing Maghrib transition.
 
 ### Worship reminders
 
@@ -56,10 +58,22 @@ astronomical prayer-time calculation.
 Duha and Khaf reminders include an "I've done it" button. Completions are stored
 per Telegram user, reminder, and local date.
 
+### Admin notification dashboard
+
+Set `ADMIN_DASHBOARD_TOKEN` to a long, unique secret, then open
+`https://<your-service-host>/admin/reminders` and authenticate with username
+`admin` and that token as the password. The dashboard refreshes every 15 seconds
+and uses `TIMEZONE` for its daily boundary; worship reminder times remain in each
+recipient's configured timezone. Scheduled, in-progress, sent, failed, and
+skipped states are read from the same durable delivery ledger used for
+idempotency and retries. “Sent” means Telegram accepted the message; the Telegram
+Bot API does not expose recipient delivery or read receipts. Keep the dashboard
+behind HTTPS and do not reuse the Telegram webhook secret.
+
 Bot messages use Telegram HTML parse mode. Plain text is escaped before sending,
 and heading lines are bolded to keep dynamic content safe and readable.
 
-Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
+Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. The browser notification dashboard is at `/admin/reminders`. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
 
 It starts checking after 22:00 Africa/Lagos on Hijri day 29. Admin monitoring does not bypass the day-29 restriction. White Days reminders run on anchor-derived Hijri days 13 and 14. SQLite delivery keys prevent duplicates after restarts.
 
@@ -97,7 +111,13 @@ SQLite extension:
    table must also include the additive `worship_reminders`, `sunnah_fasting_reminders`,
    `prayer_reminders`, `duha_tahajjud_reminders`, `khaf_thursday_reminders`, and
    `khaf_friday_reminders` integer columns. Enable
-   CloudSync for each table.
+   CloudSync for each table. The `deliveries` table must also contain the
+   additive columns `scheduled_at TEXT NOT NULL DEFAULT ''`,
+   `attempted_at TEXT NOT NULL DEFAULT ''`,
+   `status TEXT NOT NULL DEFAULT 'sent'`,
+   `attempt_count INTEGER NOT NULL DEFAULT 1`, `error_code TEXT`, and
+   `recipient TEXT NOT NULL DEFAULT ''`; add these columns to an existing
+   CloudSync deployment before upgrading the application.
 4. Set a writable `DATABASE_PATH` for the local replica (for example
    `data/monitor.sqlite3`) and add all environment values to Render; never commit
    the API key. A persistent disk is recommended for the replica, although the

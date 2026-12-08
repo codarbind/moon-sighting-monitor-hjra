@@ -54,6 +54,12 @@ class Database:
                 CREATE TABLE IF NOT EXISTS deliveries(
                     kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
                     chat_id INTEGER NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
+                    scheduled_at TEXT NOT NULL DEFAULT '',
+                    attempted_at TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'sent',
+                    attempt_count INTEGER NOT NULL DEFAULT 1,
+                    error_code TEXT,
+                    recipient TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(kind, event_key, chat_id));
                 CREATE TABLE IF NOT EXISTS worship_reminder_completions(
                     user_id INTEGER NOT NULL, reminder_id TEXT NOT NULL,
@@ -108,6 +114,29 @@ class Database:
             """)
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?) ON CONFLICT(version) DO NOTHING",
+                (self.now(),))
+            delivery_columns = {
+                row["name"] for row in self.conn.execute(
+                    "PRAGMA table_info(deliveries)").fetchall()
+            }
+            delivery_migrations = {
+                "scheduled_at": "TEXT NOT NULL DEFAULT ''",
+                "attempted_at": "TEXT NOT NULL DEFAULT ''",
+                "status": "TEXT NOT NULL DEFAULT 'sent'",
+                "attempt_count": "INTEGER NOT NULL DEFAULT 1",
+                "error_code": "TEXT",
+                "recipient": "TEXT NOT NULL DEFAULT ''",
+            }
+            for column, definition in delivery_migrations.items():
+                if column not in delivery_columns:
+                    self.conn.execute(
+                        f"ALTER TABLE deliveries ADD COLUMN {column} {definition}")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_deliveries_scheduled_at "
+                "ON deliveries(scheduled_at)")
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
+                "ON CONFLICT(version) DO NOTHING",
                 (self.now(),))
             user_columns = {
                 row["name"] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()
@@ -434,20 +463,89 @@ class Database:
                 " VALUES(?,?,?,?,?) ON CONFLICT(post_id) DO NOTHING",
                 (str(post_id), month, first_day, json.dumps(verification), self.now()))
 
-    def claim_delivery(self, kind, event, chat_id):
-        with self.lock:
-            try:
-                with self.conn:
-                    self.conn.execute("INSERT INTO deliveries VALUES(?,?,?,?)",
-                                      (kind, event, chat_id, self.now()))
+    def schedule_deliveries(self, deliveries):
+        with self.lock, self.conn:
+            self.conn.executemany(
+                """INSERT INTO deliveries
+                (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient)
+                VALUES(?,?,?,?,'scheduled',0,?)
+                ON CONFLICT(kind,event_key,chat_id) DO UPDATE SET
+                    scheduled_at=excluded.scheduled_at,
+                    recipient=excluded.recipient,
+                    status='scheduled'
+                WHERE deliveries.status='skipped'""",
+                deliveries,
+            )
+
+    def claim_delivery(self, kind, event, chat_id, scheduled_at=None, recipient=""):
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        with self.lock, self.conn:
+            updated = self.conn.execute(
+                """UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
+                attempted_at=?,error_code=NULL
+                WHERE kind=? AND event_key=? AND chat_id=?
+                AND status IN ('scheduled','failed')""",
+                (now_text, kind, event, chat_id),
+            )
+            if updated.rowcount:
                 return True
-            except sqlite3.IntegrityError:
-                return False
+            cursor = self.conn.execute(
+                """INSERT INTO deliveries
+                (kind,event_key,chat_id,sent_at,scheduled_at,attempted_at,status,
+                attempt_count,recipient)
+                VALUES(?,?,?,'',?,?,'pending',1,?)
+                ON CONFLICT(kind,event_key,chat_id) DO NOTHING""",
+                (kind, event, chat_id, scheduled_at or "", now_text, recipient),
+            )
+            return cursor.rowcount == 1
+
+    def update_delivery_status(self, kind, event, chat_id, status, error_code=None):
+        now = self.now()
+        with self.lock, self.conn:
+            if status == "sent":
+                self.conn.execute(
+                    """UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,
+                    error_code=NULL WHERE kind=? AND event_key=? AND chat_id=?""",
+                    (now, now, kind, event, chat_id),
+                )
+            else:
+                self.conn.execute(
+                    """UPDATE deliveries SET status=?,attempted_at=?,error_code=?
+                    WHERE kind=? AND event_key=? AND chat_id=?""",
+                    (status, now, error_code, kind, event, chat_id),
+                )
+
+    def skip_scheduled_delivery(self, kind, event, chat_id):
+        with self.lock, self.conn:
+            self.conn.execute(
+                """UPDATE deliveries SET status='skipped'
+                WHERE kind=? AND event_key=? AND chat_id=? AND status='scheduled'""",
+                (kind, event, chat_id),
+            )
+
+    def daily_delivery_records(self, start, end):
+        with self.lock:
+            rows = self.conn.execute(
+                """SELECT kind,event_key,chat_id,sent_at,scheduled_at,attempted_at,
+                status,attempt_count,error_code,recipient
+                FROM deliveries
+                WHERE (scheduled_at>=? AND scheduled_at<?)
+                   OR (scheduled_at='' AND
+                       COALESCE(NULLIF(sent_at,''),attempted_at)>=? AND
+                       COALESCE(NULLIF(sent_at,''),attempted_at)<?)
+                ORDER BY CASE WHEN scheduled_at='' THEN
+                    COALESCE(NULLIF(sent_at,''),attempted_at) ELSE scheduled_at END,
+                kind,event_key,chat_id""",
+                (start, end, start, end),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def worship_reminder_was_sent(self, chat_id, reminder_id, local_date):
         with self.lock:
             return bool(self.conn.execute(
-                "SELECT 1 FROM deliveries WHERE kind=? AND event_key LIKE ? AND chat_id=?",
+                "SELECT 1 FROM deliveries WHERE kind=? AND event_key LIKE ? "
+                "AND chat_id=? AND status='sent'",
                 ("worship_reminder", f"{reminder_id}:{local_date}:%", chat_id),
             ).fetchone())
 
@@ -470,10 +568,11 @@ class Database:
             ).fetchone())
 
     def release_delivery(self, kind, event, chat_id):
-        with self.lock, self.conn:
-            self.conn.execute(
-                "DELETE FROM deliveries WHERE kind=? AND event_key=? AND chat_id=?",
-                (kind, event, chat_id))
+        self.update_delivery_status(kind, event, chat_id, "failed")
+
+    def all_users(self):
+        with self.lock:
+            return self.conn.execute("SELECT * FROM users").fetchall()
 
     def claim_update(self, update_id):
         with self.lock:

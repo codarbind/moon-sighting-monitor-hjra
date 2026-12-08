@@ -46,11 +46,21 @@ def message(reminder_id: str, default: str) -> str:
     return os.getenv(key, default).replace("\\n", "\n")
 
 
+def scheduled_reminders(local_date, timezone_info=None):
+    """Yield the recurring reminder occurrences configured for a local date."""
+    for reminder_id, category, at, weekday, default_message in REMINDERS:
+        if weekday is not None and local_date.weekday() != weekday:
+            continue
+        scheduled = datetime.combine(local_date, at)
+        if timezone_info is not None:
+            scheduled = scheduled.replace(tzinfo=timezone_info)
+        yield reminder_id, category, scheduled, message(reminder_id, default_message)
+
+
 def due_reminders(local_now: datetime, grace_seconds: int):
     """Yield reminders whose local scheduled time is within the delivery grace period."""
-    for reminder_id, category, at, weekday, default_message in REMINDERS:
-        if weekday is not None and local_now.weekday() != weekday:
-            continue
+    for reminder_id, category, scheduled, text in scheduled_reminders(
+            local_now.date(), local_now.tzinfo):
         cutoff_id = REMINDER_CUTOFFS.get(reminder_id)
         if cutoff_id:
             cutoff_time = next(
@@ -58,7 +68,6 @@ def due_reminders(local_now: datetime, grace_seconds: int):
                 if candidate_id == cutoff_id)
             if local_now.time().replace(tzinfo=None) >= cutoff_time:
                 continue
-        scheduled = local_now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
         elapsed = (local_now - scheduled).total_seconds()
         if 0 <= elapsed <= grace_seconds:
-            yield reminder_id, category, message(reminder_id, default_message)
+            yield reminder_id, category, text

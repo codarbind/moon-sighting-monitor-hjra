@@ -1,11 +1,13 @@
 import unittest
 import os
+import base64
 import json
 import sqlite3
 import tempfile
 import threading
+import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
@@ -112,6 +114,20 @@ class Tests(unittest.TestCase):
   self.assertIn("Hijri: 2 Shaban",after)
   self.assertIn("Gregorian: Monday, 07 December 2026",after)
   self.assertIn("Timezone: America/New_York",after)
+ def test_welcome_includes_current_hijri_and_gregorian_dates_in_user_timezone(self):
+  service=MonitorService(db=self.db)
+  service.calendar.set_anchor("Shaban","2026-12-06")
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"timezone","Africa/Lagos")
+  timezone=ZoneInfo("Africa/Lagos")
+  with patch("service.datetime") as mocked_datetime:
+   mocked_datetime.now.return_value=datetime(2026,12,6,18,29,tzinfo=timezone)
+   before=service.command(10,"/start",False)
+   mocked_datetime.now.return_value=datetime(2026,12,6,18,30,tzinfo=timezone)
+   after=service.command(10,"/start",False)
+  self.assertIn("Sunday, 06 December 2026 (1 Shaban 1447 AH)",before)
+  self.assertIn("Monday, 07 December 2026 (2 Shaban 1447 AH)",after)
+  self.assertIn("Welcome to the Hijri Calendar & Moon-Sighting Reminder Bot.",after)
  def test_admin_calendar_confirmation(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   os.environ["TELEGRAM_ADMIN_IDS"]="20"
@@ -323,6 +339,65 @@ class Tests(unittest.TestCase):
   self.assertEqual(send.call_count,2)
   self.assertTrue(self.db.claim_delivery("worship_reminder","zuhr:2026-12-07:America/New_York",11) is False)
 
+ def test_daily_notification_dashboard_tracks_schedule_dispatch_and_timezone(self):
+  with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos","TELEGRAM_BOT_TOKEN":"test"}):
+   service=MonitorService(db=self.db)
+   service.calendar.set_anchor("Shaban","2026-12-06")
+   self.db.upsert_user(10,20)
+   self.db.set_user(10,"timezone","America/New_York")
+   now=datetime(2026,12,7,6,0,tzinfo=ZoneInfo("UTC"))
+   report=service.daily_notification_report(now)
+   subh=next(row for row in report["upcoming"] if row["type"]=="Subh")
+   self.assertEqual(subh["scheduled_time"],"11:40:00")
+   self.assertEqual(report["date"],"2026-12-07")
+   self.assertEqual(report["timezone"],"Africa/Lagos")
+   with patch.object(service.telegram,"send",return_value={"ok":True}):
+    self.assertTrue(service._send_once(
+     "worship_reminder","subh:2026-12-07:America/New_York",10,"Subh",
+     scheduled_at=datetime(2026,12,7,10,40,tzinfo=ZoneInfo("UTC")).isoformat()))
+   with patch.object(service.telegram,"send",side_effect=RuntimeError("network")):
+    self.assertFalse(service._send_once(
+     "worship_reminder","zuhr:2026-12-07:America/New_York",10,"Zuhr",
+     scheduled_at=datetime(2026,12,7,18,0,tzinfo=ZoneInfo("UTC")).isoformat()))
+   report=service.daily_notification_report(now)
+   self.assertEqual(report["statistics"]["successfully_sent"],1)
+   self.assertEqual(report["statistics"]["failed"],1)
+   self.assertGreater(report["statistics"]["pending"],0)
+   self.assertEqual(report["statistics"]["intended_recipients"],1)
+   self.assertEqual(report["statistics"]["successful_dispatch_rate"],0.5)
+   statuses={row["status"] for row in report["history"]}
+   self.assertTrue({"sent","failed","skipped"}.issubset(statuses))
+
+ def test_daily_notification_dashboard_marks_removed_schedules_skipped(self):
+  with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos"}):
+   service=MonitorService(db=self.db)
+   self.db.upsert_user(10,20)
+   self.db.set_user(10,"daily_hijri",0)
+   self.db.set_user(10,"fasting_reminders",0)
+   self.db.set_user(10,"worship_reminders",1)
+   self.db.set_user(10,"prayer_reminders",1)
+   now=datetime(2026,12,7,4,0,tzinfo=ZoneInfo("UTC"))
+   service.daily_notification_report(now)
+   self.db.set_user(10,"prayer_reminders",0)
+   report=service.daily_notification_report(
+    now+timedelta(seconds=16))
+   self.assertGreater(report["statistics"]["skipped"],0)
+   self.assertTrue(all(
+    row["status"]=="skipped" for row in report["history"]
+    if row["type"] in {"Subh","Zuhr","Asr","Maghrib","Isha"}))
+
+ def test_daily_notification_dashboard_marks_expired_reminders_skipped(self):
+  with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos",
+   "WORSHIP_REMINDER_GRACE_SECONDS":"900"}):
+   service=MonitorService(db=self.db)
+   self.db.upsert_user(10,20)
+   self.db.set_user(10,"daily_hijri",0)
+   self.db.set_user(10,"fasting_reminders",0)
+   now=datetime(2026,12,7,5,56,tzinfo=ZoneInfo("Africa/Lagos"))
+   report=service.daily_notification_report(now)
+   subh=next(row for row in report["history"] if row["type"]=="Subh")
+   self.assertEqual(subh["status"],"skipped")
+
  def test_worship_commands_and_timezone_validation(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   service=MonitorService(db=self.db)
@@ -429,6 +504,13 @@ class Tests(unittest.TestCase):
     sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,prayer_reminders INTEGER NOT NULL DEFAULT 0,
     duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
     language TEXT NOT NULL DEFAULT 'en',registered_at TEXT NOT NULL DEFAULT '')""")
+   legacy.execute("""CREATE TABLE deliveries(
+    kind TEXT NOT NULL DEFAULT '',event_key TEXT NOT NULL DEFAULT '',
+    chat_id INTEGER NOT NULL DEFAULT 0,sent_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(kind,event_key,chat_id))""")
+   legacy.execute(
+    "INSERT INTO deliveries(kind,event_key,chat_id,sent_at) VALUES('worship_reminder','old',1,?)",
+    ("2026-12-07T10:00:00+00:00",))
    legacy.execute(
     "INSERT INTO users(chat_id,user_id,announcements,reminders,fasting_reminders) "
     "VALUES(1,2,0,0,0)")
@@ -439,9 +521,13 @@ class Tests(unittest.TestCase):
    self.assertEqual(user["announcements"],0)
    self.assertEqual(user["fasting_reminders"],0)
    self.assertEqual(user["khaf_thursday_reminders"],0)
+   delivery=migrated.conn.execute(
+    "SELECT status,scheduled_at,attempt_count FROM deliveries "
+    "WHERE event_key='old'").fetchone()
+   self.assertEqual(tuple(delivery),("sent","",1))
    versions={row["version"] for row in migrated.conn.execute(
     "SELECT version FROM schema_migrations")}
-   self.assertIn(3,versions)
+   self.assertIn(4,versions)
    migrated.conn.close()
 
  def test_disabled_khaf_reminder_is_skipped_then_resumes_without_duplicates(self):
@@ -504,4 +590,33 @@ class Tests(unittest.TestCase):
    server.shutdown()
    thread.join(timeout=2)
    server.server_close()
+ def test_admin_notification_dashboard_requires_authentication_and_serves_report(self):
+  with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos"}):
+   service=MonitorService(db=self.db)
+   server=ApplicationServer(
+    ("127.0.0.1",0),make_handler(service,"/webhook",None,"dashboard-secret"))
+   thread=threading.Thread(target=server.serve_forever,daemon=True)
+   thread.start()
+   base=f"http://127.0.0.1:{server.server_address[1]}"
+   try:
+    with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+     urllib.request.urlopen(f"{base}/admin/reminders")
+    self.assertEqual(unauthorized.exception.code,401)
+    credentials=base64.b64encode(b"admin:dashboard-secret").decode("ascii")
+    request=urllib.request.Request(
+     f"{base}/admin/reminders",headers={"Authorization":f"Basic {credentials}"})
+    with urllib.request.urlopen(request) as response:
+     self.assertEqual(response.status,200)
+     self.assertIn(b"Upcoming",response.read())
+    request=urllib.request.Request(
+     f"{base}/admin/api/reminders/today",
+     headers={"Authorization":f"Basic {credentials}"})
+    with urllib.request.urlopen(request) as response:
+     report=json.loads(response.read())
+     self.assertIn("statistics",report)
+     self.assertIn("upcoming",report)
+   finally:
+    server.shutdown()
+    thread.join(timeout=2)
+    server.server_close()
 if __name__=="__main__":unittest.main()

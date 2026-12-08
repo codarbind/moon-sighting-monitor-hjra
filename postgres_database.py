@@ -30,6 +30,18 @@ class _PostgresConnection:
                     continue
                 raise
 
+    def executemany(self, query, params):
+        for attempt in range(2):
+            self._ensure_connected()
+            try:
+                return self.raw.cursor().executemany(
+                    query.replace("?", "%s"), params)
+            except Exception as exc:
+                if attempt == 0 and self._is_connection_error(exc):
+                    self.reconnect()
+                    continue
+                raise
+
     def executescript(self, script):
         # psycopg accepts a sequence of semicolon-separated SQL statements.
         return self.execute(script)
@@ -76,12 +88,14 @@ class _PostgresConnection:
         if exc_type is None:
             self.commit()
         else:
+            # Do not reconnect after an interrupted query.
+            # Roll back only if the connection is still usable.
             try:
-                self._ensure_connected()
-                self.raw.rollback()
-            except Exception as exc:
-                if self._is_connection_error(exc):
-                    self.reconnect()
+                if not getattr(self.raw, "closed", False):
+                    self.raw.rollback()
+            except Exception:
+                pass
+
         return False
 
     def close(self):
@@ -100,7 +114,13 @@ class PostgresDatabase(Database):
         if not database_url:
             raise PostgreSQLConfigurationError("DATABASE_URL is required for DATABASE_PROVIDER=postgres")
         try:
-            raw_connection = psycopg.connect(database_url, row_factory=dict_row)
+            raw_connection = psycopg.connect(
+                    database_url,
+                    row_factory=dict_row,
+                    connect_timeout=10,
+                    application_name="moon-sighting-monitor",
+                    options="-c lock_timeout=5s -c statement_timeout=60000"
+                )
         except psycopg.Error as exc:
             raise PostgreSQLConfigurationError(f"Unable to connect to PostgreSQL: {exc}") from exc
 
@@ -159,6 +179,12 @@ class PostgresDatabase(Database):
                 CREATE TABLE IF NOT EXISTS deliveries(
                     kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
                     chat_id BIGINT NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
+                    scheduled_at TEXT NOT NULL DEFAULT '',
+                    attempted_at TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'sent',
+                    attempt_count INTEGER NOT NULL DEFAULT 1,
+                    error_code TEXT,
+                    recipient TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(kind, event_key, chat_id));
                 CREATE TABLE IF NOT EXISTS worship_reminder_completions(
                     user_id BIGINT NOT NULL, reminder_id TEXT NOT NULL,
@@ -213,18 +239,31 @@ class PostgresDatabase(Database):
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?) "
                 "ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
+                "scheduled_at TEXT NOT NULL DEFAULT ''")
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
+                "attempted_at TEXT NOT NULL DEFAULT ''")
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
+                "status TEXT NOT NULL DEFAULT 'sent'")
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
+                "attempt_count INTEGER NOT NULL DEFAULT 1")
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS error_code TEXT")
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
+                "recipient TEXT NOT NULL DEFAULT ''")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_deliveries_scheduled_at "
+                "ON deliveries(scheduled_at)")
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
+                "ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("SET lock_timeout = '5s'")
 
-
-    def claim_delivery(self, kind, event, chat_id):
-        with self.lock:
-            try:
-                with self.conn:
-                    self.conn.execute("INSERT INTO deliveries VALUES(?,?,?,?)",
-                                      (kind, event, chat_id, self.now()))
-                return True
-            except self._psycopg.IntegrityError:
-                return False
 
     def claim_update(self, update_id):
         with self.lock:

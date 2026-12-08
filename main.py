@@ -142,7 +142,11 @@ def main() -> int:
             int(os.getenv("TELEGRAM_WEBHOOK_MAX_CONNECTIONS", "40")))
 
     port = int(os.getenv("PORT", "10000"))
-    server = ApplicationServer(("0.0.0.0", port), make_handler(service, webhook_path, webhook_secret))
+    server = ApplicationServer(
+        ("0.0.0.0", port),
+        make_handler(
+            service, webhook_path, webhook_secret,
+            os.getenv("ADMIN_DASHBOARD_TOKEN", "").strip()))
 
     def shutdown(signum, frame):
         stop_event.set()
