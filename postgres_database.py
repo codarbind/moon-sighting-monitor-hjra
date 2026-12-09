@@ -57,6 +57,7 @@ class _PostgresConnection:
         except Exception as exc:
             if self._is_connection_error(exc):
                 self._mark_connection_failed(exc)
+                return self.raw.execute(query.replace("?", "%s"), params)
             raise
 
     def executemany(self, query, params):
@@ -67,6 +68,7 @@ class _PostgresConnection:
         except Exception as exc:
             if self._is_connection_error(exc):
                 self._mark_connection_failed(exc)
+                return self.raw.cursor().executemany(query.replace("?", "%s"), params)
             raise
 
     def executescript(self, script):
@@ -278,6 +280,7 @@ class PostgresDatabase(Database):
                     duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
                     khaf_thursday_reminders INTEGER NOT NULL DEFAULT 0,
                     khaf_friday_reminders INTEGER NOT NULL DEFAULT 0,
+                    baqarah_reminders INTEGER NOT NULL DEFAULT 0,
                     timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
                     language TEXT NOT NULL DEFAULT 'en',
                     registered_at TEXT NOT NULL DEFAULT '',
@@ -333,6 +336,17 @@ class PostgresDatabase(Database):
                     verification_response TEXT, failure_reason TEXT,
                     final_calendar_anchor TEXT, administrator_review_status TEXT,
                     completion_at TEXT, updated_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS month_end_decisions(
+                    decision_id TEXT PRIMARY KEY, month TEXT NOT NULL, year INTEGER NOT NULL,
+                    current_day INTEGER NOT NULL, proposed_day INTEGER NOT NULL,
+                    proposed_month TEXT NOT NULL, proposed_year INTEGER NOT NULL,
+                    proposed_gregorian TEXT NOT NULL, alternative_day INTEGER NOT NULL,
+                    alternative_month TEXT NOT NULL, alternative_year INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING_REVIEW', reason TEXT NOT NULL DEFAULT '',
+                    rss_status TEXT NOT NULL DEFAULT '', announcement_post_id TEXT,
+                    announcement_link TEXT, evidence TEXT, created_at TEXT NOT NULL,
+                    review_deadline TEXT NOT NULL, reviewed_by BIGINT, reviewed_at TEXT,
+                    previous_decision TEXT, finalized_at TEXT, notification_status TEXT NOT NULL DEFAULT 'PENDING');
                 CREATE TABLE IF NOT EXISTS workflow_events(
                     id BIGSERIAL PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
                     initialization_id TEXT, level TEXT NOT NULL DEFAULT '',
@@ -349,7 +363,7 @@ class PostgresDatabase(Database):
             # Safe additive migration for databases created by earlier releases.
             for column in ("worship_reminders", "sunnah_fasting_reminders",
                            "prayer_reminders", "duha_tahajjud_reminders",
-                           "khaf_thursday_reminders", "khaf_friday_reminders"):
+                           "khaf_thursday_reminders", "khaf_friday_reminders", "baqarah_reminders"):
                 self.conn.execute(
                     f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} INTEGER NOT NULL DEFAULT 0")
             self.conn.execute(
@@ -384,6 +398,8 @@ class PostgresDatabase(Database):
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
                 "ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_month_end_pending ON month_end_decisions(status,review_deadline)")
+            self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(5,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("SET lock_timeout = '5s'")
 
 

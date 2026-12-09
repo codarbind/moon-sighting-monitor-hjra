@@ -9,25 +9,27 @@ from hijri_calendar import ISLAMIC_DAY_NOTIFICATION_TIME, MAGHRIB_TIME
 # weekday uses Python's convention: Monday=0, Sunday=6.
 REMINDERS = (
     ("subh", "prayer", time(5, 40), None,
-     "Subh (Fajr) reminder\n\nPrepare for Subh prayer with calmness and make time for its Sunnah. May Allah fill your morning with light and barakah."),
+     "Subh (Fajr) reminder\n\nBefore the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized; any additional voluntary prayer is optional nawafil. May Allah fill your morning with light and barakah."),
     ("duha_early", "special", time(9, 0), None,
      "Solatul Duha reminder\n\nA gentle reminder to observe Solatul Duha if you are able. May Allah accept your voluntary worship."),
     ("duha_late", "special", time(11, 0), None,
      "Solatul Duha reminder\n\nIf you missed the earlier reminder, there is still time for Solatul Duha. May Allah make it easy for you."),
     ("zuhr", "prayer", time(13, 0), None,
-     "Zuhr reminder\n\nPrepare early for Zuhr prayer and its Nawafil. May Allah grant us presence of heart in our salah."),
+     "Zuhr reminder\n\nBefore the fard, 4 rak'ahs Sunnah mu'akkadah are emphasized; 2 rak'ahs after are Sunnah mu'akkadah. Extra prayer is optional nawafil. May Allah grant us presence of heart in our salah."),
     ("asr", "prayer", time(15, 40), None,
-     "Asr reminder\n\nPrepare early for Asr prayer. May Allah help us guard our prayers at their proper times."),
+     "Asr reminder\n\n4 rak'ahs before Asr are a recommended, non-emphasized Sunnah; there is no regular Sunnah after it. Any nawafil remain optional. May Allah help us guard our prayers."),
     ("tabaraka", "special", time(21, 10), None,
      "Surah Al-Mulk (Tabaraka) reminder\n\nTake a few moments tonight to read Surah Al-Mulk. May Allah make the Qur'an a light and protection for you."),
     ("tahajjud_plan", "special", time(21, 30), None,
      "Tahajjud reminder\n\nPrepare for Tahajjud tonight with the intention to rise and observe this blessed prayer. May Allah make it easy for you."),
     ("maghrib", "prayer", MAGHRIB_TIME, None,
-     "Maghrib reminder\n\nMaghrib is approaching. Prepare to meet the prayer on time. May Allah accept your salah."),
+     "Maghrib reminder\n\nAfter the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized. Brief voluntary prayer before the fard is optional and must not delay it. May Allah accept your salah."),
     ("islamic_new_day", "daily_hijri", ISLAMIC_DAY_NOTIFICATION_TIME, None,
      "The new Islamic day has begun after Maghrib."),
     ("isha", "prayer", time(19, 40), None,
-     "Isha reminder\n\nPrepare for Isha prayer. End the day with remembrance, gratitude, and hope in Allah's mercy."),
+     "Isha reminder\n\n2 rak'ahs Sunnah mu'akkadah after the fard are emphasized; any further voluntary prayer is optional nawafil. End the day with remembrance, gratitude, and hope in Allah's mercy."),
+    ("baqarah", "baqarah", time(20, 15), None,
+     "Suratul Baqarah reminder\n\nSet aside time to read Suratul Baqarah today. May Allah fill your home with the Qur'an's blessing. https://quran.com/2"),
     ("monday_fast", "fasting", time(19, 0), 6,
      "Sunnah fasting reminder\n\nTomorrow is Monday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you."),
     ("thursday_fast", "fasting", time(19, 0), 2,
@@ -50,6 +52,8 @@ def scheduled_reminders(local_date, timezone_info=None):
     """Yield the recurring reminder occurrences configured for a local date."""
     for reminder_id, category, at, weekday, default_message in REMINDERS:
         if weekday is not None and local_date.weekday() != weekday:
+            continue
+        if reminder_id == "baqarah" and local_date.toordinal() % 3:
             continue
         scheduled = datetime.combine(local_date, at)
         if timezone_info is not None:

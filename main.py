@@ -47,6 +47,7 @@ def validate_config(args):
 def run_scheduler(service, stop_event):
     while not stop_event.wait(max(5, int(os.getenv("SCHEDULER_TICK_SECONDS", "30")))):
         try:
+            service.process_month_end()
             service.reminders()
             service.worship_reminders()
             service.daily_broadcasts()

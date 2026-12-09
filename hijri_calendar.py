@@ -35,6 +35,18 @@ class HijriCalendar:
   day=(today-date.fromisoformat(start)).days+1
   month_days=self.db.get_state("hijri_month_days")
   month_days=int(month_days) if month_days and month_days.isdigit() else None
+  # A completed thirty-day month is deterministic: the following Maghrib is
+  # day one of the next month.  Persist the new anchor so every caller (date
+  # command, welcome text and schedulers) sees the same authoritative state.
+  if month_days == 30 and day > 30:
+   next_month=get_next_month(month)
+   next_year=int(self.db.get_state("hijri_year") or 1447)
+   if next_month["name"] == "Muharram": next_year += 1
+   next_start=date.fromisoformat(start)+timedelta(days=30)
+   self.set_anchor(next_month["name"],next_start.isoformat(),"completed 30-day month")
+   self.db.set_state("hijri_year",str(next_year))
+   self.db.set_state("hijri_month_days","")
+   return self.current(now,timezone)
   needs_review=day>=30 and not month_days
   if month_days:
    needs_review=day>month_days

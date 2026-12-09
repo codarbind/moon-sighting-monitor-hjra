@@ -40,6 +40,7 @@ class Database:
                     duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
                     khaf_thursday_reminders INTEGER NOT NULL DEFAULT 0,
                     khaf_friday_reminders INTEGER NOT NULL DEFAULT 0,
+                    baqarah_reminders INTEGER NOT NULL DEFAULT 0,
                     timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
                     language TEXT NOT NULL DEFAULT 'en',
                     registered_at TEXT NOT NULL DEFAULT '');
@@ -95,6 +96,17 @@ class Database:
                     administrator_review_status TEXT,
                     completion_at TEXT,
                     updated_at TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS month_end_decisions(
+                    decision_id TEXT PRIMARY KEY, month TEXT NOT NULL, year INTEGER NOT NULL,
+                    current_day INTEGER NOT NULL, proposed_day INTEGER NOT NULL,
+                    proposed_month TEXT NOT NULL, proposed_year INTEGER NOT NULL,
+                    proposed_gregorian TEXT NOT NULL, alternative_day INTEGER NOT NULL,
+                    alternative_month TEXT NOT NULL, alternative_year INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING_REVIEW', reason TEXT NOT NULL DEFAULT '',
+                    rss_status TEXT NOT NULL DEFAULT '', announcement_post_id TEXT,
+                    announcement_link TEXT, evidence TEXT, created_at TEXT NOT NULL,
+                    review_deadline TEXT NOT NULL, reviewed_by INTEGER, reviewed_at TEXT,
+                    previous_decision TEXT, finalized_at TEXT, notification_status TEXT NOT NULL DEFAULT 'PENDING');
                 CREATE TABLE IF NOT EXISTS workflow_events(
                     id INTEGER PRIMARY KEY,
                     created_at TEXT NOT NULL DEFAULT '',
@@ -138,6 +150,10 @@ class Database:
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
                 "ON CONFLICT(version) DO NOTHING",
                 (self.now(),))
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_month_end_pending ON month_end_decisions(status,review_deadline)")
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(5,?) ON CONFLICT(version) DO NOTHING",
+                (self.now(),))
             user_columns = {
                 row["name"] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()
             }
@@ -150,6 +166,7 @@ class Database:
                 "duha_tahajjud_reminders": "INTEGER NOT NULL DEFAULT 0",
                 "khaf_thursday_reminders": "INTEGER NOT NULL DEFAULT 0",
                 "khaf_friday_reminders": "INTEGER NOT NULL DEFAULT 0",
+                "baqarah_reminders": "INTEGER NOT NULL DEFAULT 0",
                 "language": "TEXT NOT NULL DEFAULT 'en'",
                 "username": "TEXT",
                 "first_name": "TEXT",
@@ -257,9 +274,9 @@ class Database:
                 last_interaction_at,last_interaction_type,last_command,last_known_chat_type,
                 account_status,timezone,announcements,reminders,daily_hijri,fasting_reminders,
                 worship_reminders,sunnah_fasting_reminders,prayer_reminders,
-                duha_tahajjud_reminders,khaf_thursday_reminders,khaf_friday_reminders,
+                duha_tahajjud_reminders,khaf_thursday_reminders,khaf_friday_reminders,baqarah_reminders,
                 moon_sighting_subscription)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (chat_id, user_id, profile.get("username"), profile.get("first_name"),
                  profile.get("last_name"), display_name, profile.get("language_code"),
                  1 if profile.get("is_bot") else 0,
@@ -267,7 +284,7 @@ class Database:
                  now, now, now, profile.get("interaction_type"),
                  profile.get("last_command"), profile.get("chat_type"), "active",
                  profile.get("timezone", os.getenv("TIMEZONE", "Africa/Lagos")),
-                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
+                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
 
     def register_telegram_update(self, update):
         callback = update.get("callback_query")
@@ -299,7 +316,7 @@ class Database:
             "fasting_reminders", "timezone", "language", "moon_sighting_subscription",
             "privacy_notice_accepted", "worship_reminders", "sunnah_fasting_reminders",
             "prayer_reminders", "duha_tahajjud_reminders",
-            "khaf_thursday_reminders", "khaf_friday_reminders",
+            "khaf_thursday_reminders", "khaf_friday_reminders", "baqarah_reminders",
         }:
             raise ValueError("invalid preference")
         with self.lock, self.conn:
@@ -462,6 +479,35 @@ class Database:
                 "INSERT INTO declarations(post_id,month,first_day,verification,created_at)"
                 " VALUES(?,?,?,?,?) ON CONFLICT(post_id) DO NOTHING",
                 (str(post_id), month, first_day, json.dumps(verification), self.now()))
+
+    def active_month_end_decision(self):
+        with self.lock:
+            return self.conn.execute("""SELECT * FROM month_end_decisions
+                WHERE status IN ('PENDING_REVIEW','AWAITING_CONFIRMATION')
+                ORDER BY created_at DESC LIMIT 1""").fetchone()
+
+    def month_end_decision(self, decision_id):
+        with self.lock:
+            return self.conn.execute("SELECT * FROM month_end_decisions WHERE decision_id=?", (decision_id,)).fetchone()
+
+    def create_month_end_decision(self, values):
+        columns = ("decision_id","month","year","current_day","proposed_day","proposed_month",
+                   "proposed_year","proposed_gregorian","alternative_day","alternative_month",
+                   "alternative_year","status","reason","rss_status","announcement_post_id",
+                   "announcement_link","evidence","created_at","review_deadline","previous_decision")
+        with self.lock, self.conn:
+            self.conn.execute("INSERT INTO month_end_decisions(" + ",".join(columns) + ") VALUES(" + ",".join("?" for _ in columns) + ")",
+                              tuple(values.get(column) for column in columns))
+
+    def update_month_end_decision(self, decision_id, **values):
+        allowed = {"status","reason","rss_status","announcement_post_id","announcement_link","evidence",
+                   "reviewed_by","reviewed_at","previous_decision","finalized_at","notification_status"}
+        fields = {key:value for key,value in values.items() if key in allowed}
+        if not fields: return False
+        assignments=", ".join(f"{key}=?" for key in fields)
+        with self.lock, self.conn:
+            cursor=self.conn.execute(f"UPDATE month_end_decisions SET {assignments} WHERE decision_id=?", list(fields.values())+[decision_id])
+            return cursor.rowcount == 1
 
     def schedule_deliveries(self, deliveries):
         with self.lock, self.conn:

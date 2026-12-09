@@ -34,6 +34,7 @@ SETTING_LABELS = (
     ("Duha & Tahajjud", "duha_tahajjud_reminders"),
     ("Khaf Thursday", "khaf_thursday_reminders"),
     ("Khaf Friday", "khaf_friday_reminders"),
+    ("Suratul Baqarah (every 3 days)", "baqarah_reminders"),
 )
 SETTING_NAMES = {field: label for label, field in SETTING_LABELS}
 CONFIRMABLE_REMINDERS = {"duha_early", "duha_late", "khaf_thursday", "khaf_friday"}
@@ -128,6 +129,7 @@ class MonitorService:
             "special": "duha_tahajjud_reminders",
             "khaf_thursday": "khaf_thursday_reminders",
             "khaf_friday": "khaf_friday_reminders",
+            "baqarah": "baqarah_reminders",
         }
         for user in users:
             user_timezone = self._user_timezone(user)
@@ -348,8 +350,8 @@ class MonitorService:
             gregorian_date = date.fromisoformat(current["today"])
             date_line = (
                 
-                f"Today's date: {current['day']} {current['month']} {current['year']} AH "
-                f"({gregorian_date:%A, %d %B %Y}) "
+                f"Today's date: {gregorian_date:%A, %d %B %Y} "
+                f"({current['day']} {current['month']} {current['year']} AH)"
             )
         else:
             date_line = f"Today's date: {local_now:%A, %d %B %Y}"
@@ -392,14 +394,14 @@ class MonitorService:
             if enabled and field in {
                 "sunnah_fasting_reminders", "prayer_reminders",
                 "duha_tahajjud_reminders", "khaf_thursday_reminders",
-                "khaf_friday_reminders",
+                "khaf_friday_reminders", "baqarah_reminders",
             }:
                 self.db.set_user(chat, "worship_reminders", 1)
             if enabled and field == "worship_reminders":
                 for child in (
                     "sunnah_fasting_reminders", "prayer_reminders",
                     "duha_tahajjud_reminders", "khaf_thursday_reminders",
-                    "khaf_friday_reminders",
+                    "khaf_friday_reminders", "baqarah_reminders",
                 ):
                     self.db.set_user(chat, child, 1)
         state = "on" if enabled else "off"
@@ -710,6 +712,157 @@ class MonitorService:
                                   result="FAILED", error_code="TELEGRAM_ERROR",
                                   message=str(exc))
 
+    @staticmethod
+    def _decision_label(day, month, year):
+        suffix = "th" if 10 <= int(day) % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(int(day) % 10, "th")
+        return f"{day}{suffix} {month} {year} AH"
+
+    def _decision_text(self, decision, admin=False):
+        proposed = self._decision_label(decision["proposed_day"], decision["proposed_month"], decision["proposed_year"])
+        alternative = self._decision_label(decision["alternative_day"], decision["alternative_month"], decision["alternative_year"])
+        if admin:
+            return ("Month-end date review\n\n"
+                    f"Current confirmed date: 29th {decision['month']} {decision['year']} AH\n"
+                    f"Proposed next date: {proposed}\nAlternative: {alternative}\n"
+                    f"RSS result: {decision['rss_status']}\nReason: {decision['reason']}\n"
+                    f"Source: {decision['announcement_link'] or 'none'}\n"
+                    f"Review deadline: {decision['review_deadline']}\n"
+                    "Choose Date is Correct to review the proposal, or Date is Wrong to review the alternative.")
+        confirmation = "confirmed" if decision["proposed_day"] == 1 else "not confirmed"
+        link = f"\nSource: {decision['announcement_link']}" if decision["announcement_link"] else ""
+        return (f"Hijri calendar update\n\nThe next observed date is {proposed}.\n"
+                f"New month: {confirmation}.\n{decision['reason']}{link}\n"
+                "This is subject to the administrators' review window.")
+
+    def _notify_month_end_decision(self, decision):
+        for admin in self.admins:
+            markup = {"inline_keyboard": [[
+                {"text": "Date is Wrong", "callback_data": f"monthend:{decision['decision_id']}:wrong"},
+                {"text": "Date is Correct", "callback_data": f"monthend:{decision['decision_id']}:correct"},
+            ]]}
+            self._send_once("month_end_admin", decision["decision_id"], int(admin),
+                            self._decision_text(decision, admin=True), markup)
+        for user in self.db.subscribers("announcement"):
+            self._send_once("month_end_provisional", decision["decision_id"], user["chat_id"],
+                            self._decision_text(decision), recipient=self._dashboard_recipient(user))
+
+    def _find_sultanate_announcement(self, current):
+        """Return verified candidate details; feed failures never become 'no sighting'."""
+        expected = self.calendar.expected_next()
+        url = os.getenv("MOON_SIGHTING_RSS_URL") or os.getenv("RSS_URL") or (
+            f"https://fxtwitter.com/{os.getenv('MOON_SIGHTING_HANDLE', 'moonsightingng').lstrip('@')}/feed.xml")
+        try:
+            posts = fetch_recent_tweets(url, int(os.getenv("RSS_LIMIT", "10")))
+        except Exception as exc:
+            LOG.warning("Month-end RSS fetch failed: %s", exc)
+            return "RSS_FETCH_FAILED", None, str(exc)
+        if not posts:
+            return "RSS_UNAVAILABLE", None, "The configured RSS feed returned no usable entries."
+        irrelevant = False
+        for post in posts:
+            scored = score_tweet(post, expected)
+            self.db.save_post(post, scored)
+            publication = self._parse_publication_date(post.get("pubDate"))
+            # Old posts may describe a genuine declaration but cannot decide this month.
+            if publication and publication.date() < date.fromisoformat(current["today"]) - timedelta(days=2):
+                irrelevant = True
+                continue
+            text = post.get("text", "").lower()
+            official = any(word in text for word in ("sultan", "sultanate")) or bool(os.getenv("MOON_SIGHTING_RSS_URL"))
+            if scored["eligible"] and scored["expected_month_alias"] and official:
+                return "CONFIRMED_SULTANATE_ANNOUNCEMENT", post, "Configured Sultanate feed contains a current-month declaration."
+            irrelevant = True
+        return ("INVALID_OR_IRRELEVANT_ANNOUNCEMENT" if irrelevant else "NO_ANNOUNCEMENT_FOUND",
+                None, "No current-month Sultanate moon-sighting declaration was found.")
+
+    def process_month_end(self, now=None):
+        """Persist the day-29 decision and finalize expired reviews after restart-safe deadlines."""
+        now = now or datetime.now(LAGOS)
+        if now.tzinfo is None: now = now.replace(tzinfo=LAGOS)
+        else: now = now.astimezone(LAGOS)
+        pending = self.db.active_month_end_decision()
+        if pending:
+            deadline = datetime.fromisoformat(pending["review_deadline"])
+            if deadline.tzinfo is None: deadline = deadline.replace(tzinfo=LAGOS)
+            if now >= deadline:
+                self._finalize_month_end(pending, None, "Review window expired")
+            return
+        previous = self._declaration_calendar_date(now)
+        current = self.calendar.current(now, LAGOS)
+        if not previous or previous["day"] != 29 or not current or current["day"] != 30:
+            return
+        status, post, reason = self._find_sultanate_announcement(previous)
+        next_month = self.calendar.expected_next()
+        next_year = previous["year"] + (1 if next_month["name"] == "Muharram" else 0)
+        confirmed = status == "CONFIRMED_SULTANATE_ANNOUNCEMENT"
+        proposed_day, proposed_month, proposed_year = (1, next_month["name"], next_year) if confirmed else (30, previous["month"], previous["year"])
+        alternative_day, alternative_month, alternative_year = (30, previous["month"], previous["year"]) if confirmed else (1, next_month["name"], next_year)
+        decision_id = f"{previous['year']}-{previous['month']}-{previous['start_date']}"
+        values = {"decision_id": decision_id, "month": previous["month"], "year": previous["year"], "current_day": 29,
+                  "proposed_day": proposed_day, "proposed_month": proposed_month, "proposed_year": proposed_year,
+                  "proposed_gregorian": current["today"], "alternative_day": alternative_day,
+                  "alternative_month": alternative_month, "alternative_year": alternative_year,
+                  "status": "PENDING_REVIEW", "reason": reason, "rss_status": status,
+                  "announcement_post_id": str(post.get("id")) if post else None,
+                  "announcement_link": post.get("link") if post else None,
+                  "evidence": json.dumps(post or {}), "created_at": now.isoformat(),
+                  "review_deadline": (now + timedelta(minutes=30)).isoformat(), "previous_decision": None}
+        self.db.create_month_end_decision(values)
+        decision = self.db.month_end_decision(decision_id)
+        self._notify_month_end_decision(decision)
+
+    def _finalize_month_end(self, decision, administrator_id, reason):
+        if decision["status"] == "FINALIZED": return "This decision has already been finalized."
+        if decision["proposed_day"] == 1:
+            self.calendar.set_confirmed_month(decision["proposed_month"], 1, decision["proposed_year"],
+                                              decision["proposed_gregorian"], administrator_id,
+                                              reason, "Sultanate announcement")
+        else:
+            self.db.set_state("hijri_month_days", "30")
+            self.db.set_state("calendar_status", "confirmed")
+        self.db.update_month_end_decision(decision["decision_id"], status="FINALIZED", reviewed_by=administrator_id,
+                                          reviewed_at=datetime.now(LAGOS).isoformat() if administrator_id else None,
+                                          finalized_at=datetime.now(LAGOS).isoformat(), notification_status="FINALIZED")
+        finalized = self.db.month_end_decision(decision["decision_id"])
+        final_text = self._decision_text(finalized).replace(
+            "This is subject to the administrators' review window.", "This decision has now been finalized.")
+        for user in self.db.subscribers("announcement"):
+            self._send_once("month_end_final", decision["decision_id"], user["chat_id"], final_text,
+                            recipient=self._dashboard_recipient(user))
+        self._notify_admins("Month-end decision finalized: " + self._decision_label(
+            finalized["proposed_day"], finalized["proposed_month"], finalized["proposed_year"]))
+        self.db.log_event("INFO", "calendar", "month_end_finalized", result="FINALIZED", message=decision["decision_id"])
+        return "Month-end decision finalized."
+
+    def _month_end_callback(self, administrator_id, data):
+        parts=data.split(":")
+        if len(parts)!=3: return "This date-review control is invalid.", None
+        decision=self.db.month_end_decision(parts[1])
+        if not decision: return "This date-review control has expired.", None
+        if decision["status"] == "FINALIZED": return "This decision has already been finalized.", None
+        action=parts[2]
+        if action in {"correct","wrong"}:
+            selected = "proposed" if action == "correct" else "alternative"
+            value = self._decision_label(decision[f"{selected}_day"], decision[f"{selected}_month"], decision[f"{selected}_year"])
+            other = "alternative" if selected == "proposed" else "proposed"
+            other_value = self._decision_label(decision[f"{other}_day"], decision[f"{other}_month"], decision[f"{other}_year"])
+            self.db.update_month_end_decision(decision["decision_id"], status="AWAITING_CONFIRMATION", previous_decision=selected)
+            markup={"inline_keyboard":[[
+                {"text":f"YES, Date is {value}","callback_data":f"monthend:{decision['decision_id']}:yes"},
+                {"text":f"NO, Date is {other_value}","callback_data":f"monthend:{decision['decision_id']}:no"}]]}
+            return f"Are you sure the date is {value}?", markup
+        if action in {"yes","no"}:
+            selected=decision["previous_decision"] or "proposed"
+            if action == "no": selected="alternative" if selected == "proposed" else "proposed"
+            updates={"proposed_day": decision[f"{selected}_day"], "proposed_month":decision[f"{selected}_month"], "proposed_year":decision[f"{selected}_year"]}
+            # Store selected result first, then finalize atomically enough for callback idempotency.
+            with self.db.lock, self.db.conn:
+                self.db.conn.execute("UPDATE month_end_decisions SET proposed_day=?, proposed_month=?, proposed_year=? WHERE decision_id=? AND status='AWAITING_CONFIRMATION'",
+                                     (updates["proposed_day"],updates["proposed_month"],updates["proposed_year"],decision["decision_id"]))
+            decision=self.db.month_end_decision(decision["decision_id"])
+            return self._finalize_month_end(decision, administrator_id, "Administrator two-step confirmation"), None
+        return "This date-review control is invalid.", None
+
     def _is_hijri_day_29(self, current=None):
         if current is None:
             current = self.calendar.current()
@@ -776,6 +929,8 @@ class MonitorService:
         self.db.set_state(state_key + ":next_retry_at", next_retry.isoformat())
 
     def check_declarations(self, force=False):
+        if self.db.active_month_end_decision():
+            return
         if force:
             LOG.info("Manual RSS check requested; day-29 and retry limits remain enforced.")
         current = self._declaration_calendar_date()
@@ -962,6 +1117,7 @@ class MonitorService:
                     "special": "duha_tahajjud_reminders",
                     "khaf_thursday": "khaf_thursday_reminders",
                     "khaf_friday": "khaf_friday_reminders",
+                    "baqarah": "baqarah_reminders",
                 }[category]
                 if not user[enabled]:
                     continue
@@ -1134,6 +1290,21 @@ class MonitorService:
             chat = message.get("chat", {}).get("id")
             uid = (callback.get("from") or {}).get("id")
             data = callback.get("data", "")
+            if data.startswith("monthend:"):
+                if not chat or not uid or str(uid) not in self.admins:
+                    response, markup = "Only an authorized administrator can review this decision.", None
+                else:
+                    response, markup = self._month_end_callback(uid, data)
+                try:
+                    self.telegram.answer_callback_query(callback["id"], response)
+                    if response:
+                        if markup:
+                            self.telegram.send(chat, response, markup)
+                        else:
+                            self.telegram.send(chat, response)
+                except Exception as exc:
+                    self.db.log("ERROR", str(exc))
+                return True
             if data.startswith("done:"):
                 response = (
                     self._record_reminder_completion(chat, uid, data)
@@ -1229,6 +1400,7 @@ class MonitorService:
             "/admin_test\n\n"
             "CALENDAR\n"
             "/admin_date or /admin_calendarstatus\n"
+            "/admin_monthend (view pending month-end review)\n"
             "/admin_calendarhistory\n"
             "/admin_setdate 16 Jumada al-Thani 1448 2026-12-06\n"
             "/admin_sethijri 17 Rajab 1448\n"
@@ -1361,7 +1533,7 @@ class MonitorService:
             if enabled:
                 for field in ("sunnah_fasting_reminders", "prayer_reminders",
                               "duha_tahajjud_reminders", "khaf_thursday_reminders",
-                              "khaf_friday_reminders"):
+                              "khaf_friday_reminders", "baqarah_reminders"):
                     self.db.set_user(chat, field, 1)
             return ("Worship reminders have been turned on: prayer, Duha/Tahajjud, "
                     "Sunnah fasting, and Khaf. "
@@ -1478,6 +1650,11 @@ class MonitorService:
                 f"Calendar Status: {current['status'].title()}\n"
                 f"Next Month: {self.calendar.expected_next()['name']}"
             )
+        if cmd == "/admin_monthend":
+            decision = self.db.active_month_end_decision()
+            if not decision:
+                return "No month-end decision is awaiting review."
+            return self._decision_text(decision, admin=True)
         if cmd == "/admin_status":
             current = self.calendar.current()
             counts = self.db.counts()
@@ -1703,6 +1880,7 @@ class MonitorService:
     def tick(self, scheduler_only=False):
         if not scheduler_only:
             self.handle_commands()
+        self.process_month_end()
         self.reminders()
         self.worship_reminders()
         self.daily_broadcasts()
