@@ -1,9 +1,14 @@
 """PostgreSQL persistence adapter for the moon-sighting monitor."""
 from __future__ import annotations
 
+import logging
+import os
 import threading
+import time
 
 from storage import Database
+
+logger = logging.getLogger(__name__)
 
 
 class PostgreSQLConfigurationError(RuntimeError):
@@ -11,54 +16,79 @@ class PostgreSQLConfigurationError(RuntimeError):
 
 
 class _PostgresConnection:
-    """Keep Database's SQLite-style transaction usage while using psycopg."""
+    """Keep Database's SQLite-style transaction usage while using psycopg.
 
-    def __init__(self, connection, psycopg=None, database_url=None, row_factory=None):
+    Connection retries are bounded. Once the retry budget is exhausted, the
+    adapter stays unavailable until the process is restarted (or explicitly
+    reset by calling reset_circuit_breaker()).
+    """
+
+    def __init__(
+        self,
+        connection,
+        psycopg=None,
+        database_url=None,
+        row_factory=None,
+        max_retries=5,
+        connect_timeout=5,
+        backoff_base=1,
+        backoff_max=30,
+    ):
         self.raw = connection
         self._psycopg = psycopg
         self._database_url = database_url
         self._row_factory = row_factory
+        self.max_retries = max(1, int(max_retries))
+        self.connect_timeout = max(1, int(connect_timeout))
+        self.backoff_base = max(0.1, float(backoff_base))
+        self.backoff_max = max(self.backoff_base, float(backoff_max))
+        self._reconnect_failures = 0
+        self._circuit_open = False
+        self._reconnect_lock = threading.Lock()
+
+    @property
+    def unavailable(self):
+        return self._circuit_open
 
     def execute(self, query, params=None):
-        for attempt in range(2):
-            self._ensure_connected()
-            try:
-                return self.raw.execute(query.replace("?", "%s"), params)
-            except Exception as exc:
-                if attempt == 0 and self._is_connection_error(exc):
-                    self.reconnect()
-                    continue
-                raise
+        self._ensure_connected()
+        try:
+            return self.raw.execute(query.replace("?", "%s"), params)
+        except Exception as exc:
+            if self._is_connection_error(exc):
+                self._mark_connection_failed(exc)
+            raise
 
     def executemany(self, query, params):
-        for attempt in range(2):
-            self._ensure_connected()
-            try:
-                return self.raw.cursor().executemany(
-                    query.replace("?", "%s"), params)
-            except Exception as exc:
-                if attempt == 0 and self._is_connection_error(exc):
-                    self.reconnect()
-                    continue
-                raise
+        self._ensure_connected()
+        try:
+            return self.raw.cursor().executemany(
+                query.replace("?", "%s"), params)
+        except Exception as exc:
+            if self._is_connection_error(exc):
+                self._mark_connection_failed(exc)
+            raise
 
     def executescript(self, script):
         # psycopg accepts a sequence of semicolon-separated SQL statements.
         return self.execute(script)
 
     def commit(self):
-        for attempt in range(2):
-            self._ensure_connected()
-            try:
-                self.raw.commit()
-                return
-            except Exception as exc:
-                if attempt == 0 and self._is_connection_error(exc):
-                    self.reconnect()
-                    continue
-                raise
+        self._ensure_connected()
+        try:
+            self.raw.commit()
+        except Exception as exc:
+            if self._is_connection_error(exc):
+                self._mark_connection_failed(exc)
+            raise
 
     def _ensure_connected(self):
+        if self._circuit_open:
+            raise RuntimeError(
+                "PostgreSQL connection circuit breaker is open; "
+                "connection retries have been stopped. Restart the service "
+                "after checking database availability."
+            )
         if getattr(self.raw, "closed", False):
             self.reconnect()
 
@@ -67,19 +97,70 @@ class _PostgresConnection:
             return isinstance(exc, self._psycopg.OperationalError)
         return False
 
+    def _mark_connection_failed(self, exc):
+        logger.error("PostgreSQL connection lost: %s", exc)
+        self.reconnect()
+
     def reconnect(self):
         if not self._psycopg or not self._database_url:
+            self._circuit_open = True
             raise RuntimeError("PostgreSQL connection cannot be re-established")
-        try:
-            self.raw.close()
-        except Exception:
-            pass
-        self.raw = self._psycopg.connect(
-            self._database_url,
-            row_factory=self._row_factory,
-            connect_timeout=10,
-            application_name="moon-sighting-monitor",
-        )
+        with self._reconnect_lock:
+            if self._circuit_open:
+                raise RuntimeError(
+                    "PostgreSQL reconnect circuit breaker is open; retries stopped."
+                )
+            try:
+                self.raw.close()
+            except Exception:
+                pass
+
+            for attempt in range(1, self.max_retries + 1):
+                try:
+                    logger.warning(
+                        "PostgreSQL reconnect attempt %d/%d",
+                        attempt, self.max_retries
+                    )
+                    self.raw = self._psycopg.connect(
+                        self._database_url,
+                        row_factory=self._row_factory,
+                        connect_timeout=self.connect_timeout,
+                        application_name="moon-sighting-monitor",
+                    )
+                    self._reconnect_failures = 0
+                    logger.info("PostgreSQL connection restored")
+                    return
+                except self._psycopg.OperationalError as exc:
+                    self._reconnect_failures += 1
+                    logger.error(
+                        "PostgreSQL reconnect failed (%d/%d): %s",
+                        attempt, self.max_retries, exc
+                    )
+                    if attempt < self.max_retries:
+                        delay = min(
+                            self.backoff_base * (2 ** (attempt - 1)),
+                            self.backoff_max,
+                        )
+                        logger.warning("Waiting %.1f seconds before retry", delay)
+                        time.sleep(delay)
+
+            self._circuit_open = True
+            logger.critical(
+                "PostgreSQL reconnect retry limit (%d) exhausted. "
+                "Circuit breaker opened; no further automatic attempts.",
+                self.max_retries,
+            )
+            raise RuntimeError(
+                f"PostgreSQL unavailable after {self.max_retries} reconnect attempts; "
+                "automatic retries stopped."
+            )
+
+    def reset_circuit_breaker(self):
+        """Explicitly allow another bounded reconnect cycle after an operator check."""
+        with self._reconnect_lock:
+            self._circuit_open = False
+            self._reconnect_failures = 0
+            logger.warning("PostgreSQL reconnect circuit breaker manually reset")
 
     def __enter__(self):
         return self
@@ -112,26 +193,67 @@ class PostgresDatabase(Database):
                 "PostgreSQL support requires psycopg; run pip install -r requirements.txt") from exc
 
         if not database_url:
-            raise PostgreSQLConfigurationError("DATABASE_URL is required for DATABASE_PROVIDER=postgres")
-        try:
-            raw_connection = psycopg.connect(
-                    database_url,
-                    row_factory=dict_row,
-                    connect_timeout=10,
-                    application_name="moon-sighting-monitor",
-                    options="-c lock_timeout=5s -c statement_timeout=60000"
-                )
-        except psycopg.Error as exc:
-            raise PostgreSQLConfigurationError(f"Unable to connect to PostgreSQL: {exc}") from exc
+            raise PostgreSQLConfigurationError(
+                "DATABASE_URL is required for DATABASE_PROVIDER=postgres"
+            )
 
         self._psycopg = psycopg
+        self.lock = threading.RLock()
+        max_retries = int(os.getenv("POSTGRES_CONNECT_MAX_RETRIES", "5"))
+        connect_timeout = int(os.getenv("POSTGRES_CONNECT_TIMEOUT", "5"))
+        backoff_base = float(os.getenv("POSTGRES_CONNECT_BACKOFF_BASE", "1"))
+        backoff_max = float(os.getenv("POSTGRES_CONNECT_BACKOFF_MAX", "30"))
+
+        raw_connection = None
+        last_error = None
+        for attempt in range(1, max(1, max_retries) + 1):
+            try:
+                logger.info(
+                    "PostgreSQL startup connection attempt %d/%d",
+                    attempt, max(1, max_retries)
+                )
+                raw_connection = psycopg.connect(
+                    database_url,
+                    row_factory=dict_row,
+                    connect_timeout=max(1, connect_timeout),
+                    application_name="moon-sighting-monitor",
+                    options="-c lock_timeout=5s -c statement_timeout=60000",
+                )
+                break
+            except psycopg.OperationalError as exc:
+                last_error = exc
+                logger.error(
+                    "PostgreSQL startup connection failed (%d/%d): %s",
+                    attempt, max(1, max_retries), exc
+                )
+                if attempt < max(1, max_retries):
+                    delay = min(
+                        max(0.1, backoff_base) * (2 ** (attempt - 1)),
+                        max(max(0.1, backoff_base), backoff_max),
+                    )
+                    logger.warning("Waiting %.1f seconds before startup retry", delay)
+                    time.sleep(delay)
+
+        if raw_connection is None:
+            logger.critical(
+                "PostgreSQL startup retries exhausted. Service initialization "
+                "will fail instead of continuing to hammer the database."
+            )
+            raise PostgreSQLConfigurationError(
+                f"Unable to connect to PostgreSQL after {max(1, max_retries)} "
+                f"attempts: {last_error}"
+            ) from last_error
+
         self.conn = _PostgresConnection(
             raw_connection,
             psycopg=psycopg,
             database_url=database_url,
             row_factory=dict_row,
+            max_retries=max_retries,
+            connect_timeout=connect_timeout,
+            backoff_base=backoff_base,
+            backoff_max=backoff_max,
         )
-        self.lock = threading.RLock()
         self.init()
 
     def init(self):
