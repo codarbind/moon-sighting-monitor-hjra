@@ -1213,7 +1213,8 @@ class MonitorService:
         if not self.telegram.token:
             return
         try:
-            updates = self.telegram.updates(int(self.db.get_state("telegram_offset") or "0"))
+            # Offset is a coordination checkpoint; never use a stale value.
+            updates = self.telegram.updates(int(self.db.get_state("telegram_offset", fresh=True) or "0"))
         except Exception as exc:
             self.db.log("ERROR", str(exc))
             return
@@ -1897,5 +1898,6 @@ class MonitorService:
             else:
                 self.run_calendar_initialization()
         now = datetime.now(LAGOS)
-        if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or self.db.get_state("monitoring") == "1":
+        # An administrator may have changed this shared coordination flag.
+        if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or self.db.get_state("monitoring", fresh=True) == "1":
             self.check_declarations()

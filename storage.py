@@ -4,8 +4,13 @@ from __future__ import annotations
 import sqlite3
 import threading
 import os
+import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -17,7 +22,58 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.lock = threading.RLock()
+        self._init_state_cache()
         self.init()
+
+    # State is read on virtually every scheduler tick and command.  Most keys
+    # are configuration/anchor values and are safe to retain until this process
+    # changes them.  Coordination keys get a short, deliberately separate TTL.
+    _VOLATILE_STATE_KEYS = {
+        "monitoring",
+        "telegram_offset",
+        "pending_declaration",
+        "pending_initialization_confirmation",
+    }
+    _VOLATILE_STATE_PREFIXES = ("declaration_rss:", "pending_admin_action:")
+
+    def _init_state_cache(self):
+        """Initialise only local structures; never pre-load the state table."""
+        self._state_cache = {}
+        self._state_cache_stats = {
+            "get_calls": 0,
+            "hits": 0,
+            "misses": 0,
+            "queries": 0,
+            "invalidations": 0,
+            "fresh_reads": 0,
+        }
+        try:
+            self._volatile_state_ttl = max(
+                0.0, float(os.getenv("STATE_CACHE_VOLATILE_TTL_SECONDS", "5")))
+        except ValueError:
+            self._volatile_state_ttl = 5.0
+            logger.warning("Invalid STATE_CACHE_VOLATILE_TTL_SECONDS; using 5 seconds")
+
+    def _state_ttl(self, key):
+        if key in self._VOLATILE_STATE_KEYS or key.startswith(self._VOLATILE_STATE_PREFIXES):
+            return self._volatile_state_ttl
+        return None
+
+    def _cache_state(self, key, value):
+        ttl = self._state_ttl(key)
+        expires_at = None if ttl is None else time.monotonic() + ttl
+        self._state_cache[key] = (value, expires_at)
+
+    def state_cache_stats(self):
+        """Return local state-cache counters without querying the database."""
+        with self.lock:
+            return dict(self._state_cache_stats)
+
+    def log_state_cache_stats(self):
+        """Emit cache diagnostics for operations dashboards or troubleshooting."""
+        stats = self.state_cache_stats()
+        logger.info("state cache stats: %s", stats)
+        return stats
 
     def init(self):
         with self.lock:
@@ -216,15 +272,61 @@ class Database:
         return datetime.now(timezone.utc).isoformat()
 
     def set_state(self, k, v):
-        with self.lock, self.conn:
-            self.conn.execute(
-                "INSERT INTO state VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-                (k, v, self.now()))
-
-    def get_state(self, k):
         with self.lock:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO state VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (k, v, self.now()))
+            # Only expose the new value after the transaction has committed,
+            # while still excluding readers from an old-cache/new-DB gap.
+            self._cache_state(k, v)
+
+    def get_state(self, k, *, fresh=False):
+        """Return a state value, optionally bypassing the process-local cache.
+
+        ``fresh=True`` is for correctness-sensitive coordination reads.  It
+        always queries the database and refreshes the local entry after a
+        successful query; a database error is propagated and leaves the old
+        entry untouched.
+        """
+        with self.lock:
+            self._state_cache_stats["get_calls"] += 1
+            if fresh:
+                self._state_cache_stats["fresh_reads"] += 1
+            else:
+                cached = self._state_cache.get(k)
+                if cached is not None:
+                    value, expires_at = cached
+                    if expires_at is None or time.monotonic() < expires_at:
+                        self._state_cache_stats["hits"] += 1
+                        return value
+                    del self._state_cache[k]
+            self._state_cache_stats["misses"] += 1
+            self._state_cache_stats["queries"] += 1
             row = self.conn.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
-            return row["value"] if row else None
+            value = row["value"] if row else None
+            # Cache None too: absent keys are often checked on every tick.
+            self._cache_state(k, value)
+            return value
+
+    def delete_state(self, k):
+        """Delete a state key and invalidate its local cached value."""
+        with self.lock:
+            with self.conn:
+                self.conn.execute("DELETE FROM state WHERE key=?", (k,))
+            self._state_cache.pop(k, None)
+            self._state_cache_stats["invalidations"] += 1
+
+    def invalidate_state_cache(self, k=None):
+        """Discard one key (or all keys) after an external state update."""
+        with self.lock:
+            if k is None:
+                invalidated = len(self._state_cache)
+                self._state_cache.clear()
+            else:
+                invalidated = int(k in self._state_cache)
+                self._state_cache.pop(k, None)
+            self._state_cache_stats["invalidations"] += invalidated
 
     def log(self, level, message):
         with self.lock, self.conn:

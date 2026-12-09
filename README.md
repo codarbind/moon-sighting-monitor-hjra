@@ -174,6 +174,22 @@ duplicate scheduled announcements and reminders. Webhook deliveries and notifica
 unique database constraints for retry recovery. Restart recovery does not require an incoming
 HTTP request to keep the scheduler alive.
 
+### State-read cache
+
+Each process keeps an on-demand in-memory cache for `state` values. Calendar anchors,
+calendar metadata, and dashboard timestamps remain cached until this process writes or
+explicitly invalidates them. Coordination keys (`monitoring`, `telegram_offset`, pending
+actions, and `declaration_rss:*`) use the bounded
+`STATE_CACHE_VOLATILE_TTL_SECONDS` refresh interval (default: 5 seconds). Code that requires
+the latest committed value can call `get_state(key, fresh=True)`; the Telegram offset and
+scheduler monitoring flag do so. No state is loaded at startup solely to populate this cache.
+
+The supported topology remains one scheduler/web instance. There is therefore no indefinite
+cross-instance cache coherency promise; do not horizontally scale this service until scheduler
+locking and shared invalidation (for example PostgreSQL `LISTEN`/`NOTIFY`) are introduced.
+`db.state_cache_stats()` and `db.log_state_cache_stats()` expose local lookup, hit, miss,
+query, invalidation, and fresh-read counters.
+
 ## Important limits
 
 Hijri observation cannot safely be inferred from Gregorian dates: this app requires an explicit, auditable anchor and updates it only after verification. RSS, Telegram, and OpenRouter errors are logged; the next tick retries. Confirm the configured source account is authoritative. Never commit credentials; rotate any credential that was pasted into a chat or prompt.

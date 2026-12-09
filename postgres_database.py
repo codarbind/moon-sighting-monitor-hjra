@@ -201,6 +201,7 @@ class PostgresDatabase(Database):
 
         self._psycopg = psycopg
         self.lock = threading.RLock()
+        self._init_state_cache()
         max_retries = int(os.getenv("POSTGRES_CONNECT_MAX_RETRIES", "5"))
         connect_timeout = int(os.getenv("POSTGRES_CONNECT_TIMEOUT", "5"))
         backoff_base = float(os.getenv("POSTGRES_CONNECT_BACKOFF_BASE", "1"))

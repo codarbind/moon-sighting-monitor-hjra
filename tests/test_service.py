@@ -30,6 +30,72 @@ class Tests(unittest.TestCase):
   nxt=get_next_month("Shaban");self.assertEqual(nxt["name"],"Ramadan")
   r=score_tweet({"text":"The Sultan has declared tomorrow the first day of Ramadan after moon sighting."},nxt)
   self.assertTrue(r["eligible"]);self.assertGreaterEqual(r["score"],25)
+
+ def test_state_cache_queries_once_then_returns_cached_value(self):
+  queries=[]
+  self.db.conn.set_trace_callback(queries.append)
+  self.db.set_state("hijri_month","Shaban")
+  # Simulate the first lookup in a newly started process without relying on a
+  # filesystem database in this restricted test environment.
+  self.db.invalidate_state_cache("hijri_month")
+  self.assertEqual(self.db.get_state("hijri_month"),"Shaban")
+  self.assertEqual(self.db.get_state("hijri_month"),"Shaban")
+  self.assertEqual(sum("SELECT value FROM state" in q for q in queries),1)
+
+ def test_state_cache_updates_deletes_and_caches_missing_keys(self):
+  queries=[];self.db.conn.set_trace_callback(queries.append)
+  self.assertIsNone(self.db.get_state("does_not_exist"))
+  self.assertIsNone(self.db.get_state("does_not_exist"))
+  self.assertEqual(sum("SELECT value FROM state" in q for q in queries),1)
+  self.db.set_state("state_key","old")
+  self.assertEqual(self.db.get_state("state_key"),"old")
+  self.db.set_state("state_key","new")
+  self.assertEqual(self.db.get_state("state_key"),"new")
+  self.db.delete_state("state_key")
+  self.assertIsNone(self.db.get_state("state_key"))
+  self.assertGreaterEqual(self.db.state_cache_stats()["invalidations"],1)
+
+ def test_state_cache_fresh_read_bypasses_cache_and_updates_it(self):
+  self.db.set_state("hijri_month","Shaban")
+  self.assertEqual(self.db.get_state("hijri_month"),"Shaban")
+  # Simulate an external writer without updating this instance's cache.
+  with self.db.conn:
+   self.db.conn.execute("UPDATE state SET value='Ramadan' WHERE key='hijri_month'")
+  self.assertEqual(self.db.get_state("hijri_month"),"Shaban")
+  self.assertEqual(self.db.get_state("hijri_month",fresh=True),"Ramadan")
+  self.assertEqual(self.db.get_state("hijri_month"),"Ramadan")
+  self.assertEqual(self.db.state_cache_stats()["fresh_reads"],1)
+
+ def test_state_cache_is_thread_safe_for_a_cold_key(self):
+  self.db.set_state("hijri_year","1448")
+  self.db.invalidate_state_cache("hijri_year")
+  results=[];threads=[]
+  for _ in range(12):
+   thread=threading.Thread(target=lambda: results.append(self.db.get_state("hijri_year")))
+   threads.append(thread);thread.start()
+  for thread in threads:thread.join()
+  self.assertEqual(results,["1448"]*12)
+  self.assertEqual(self.db.state_cache_stats()["queries"],1)
+
+ def test_calendar_reads_do_not_repeat_state_queries_on_each_tick(self):
+  calendar=HijriCalendar(self.db)
+  calendar.set_anchor("Shaban","2026-12-06")
+  self.db.set_state("hijri_year","1447")
+  self.db.invalidate_state_cache()
+  queries=[];self.db.conn.set_trace_callback(queries.append)
+  now=datetime(2026,12,6,12,tzinfo=ZoneInfo("Africa/Lagos"))
+  calendar.current(now)
+  first=sum("SELECT value FROM state" in q for q in queries)
+  calendar.current(now + timedelta(minutes=1))
+  self.assertEqual(first,6)
+  self.assertEqual(sum("SELECT value FROM state" in q for q in queries),6)
+
+ def test_fresh_state_read_raises_when_database_is_unavailable(self):
+  database=Database(":memory:")
+  database.set_state("hijri_month","Shaban")
+  database.conn.close()
+  with self.assertRaises(sqlite3.ProgrammingError):
+   database.get_state("hijri_month",fresh=True)
  def test_required_terms(self):self.assertFalse(score_tweet({"text":"Is tomorrow Ramadan?"},get_next_month("Shaban"))["eligible"])
  def test_day_29_and_anchor(self):
   c=HijriCalendar(self.db);c.set_anchor("Shaban","2026-02-17")
