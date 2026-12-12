@@ -1,21 +1,27 @@
 """Administrator-correctable Hijri anchor; deliberately no Gregorian approximation."""
+import logging
 from datetime import date,datetime,time,timedelta
 from zoneinfo import ZoneInfo
 from moon_months import get_next_month, normalize, MONTHS
 LAGOS=ZoneInfo("Africa/Lagos")
 MAGHRIB_TIME=time(18,30)
 ISLAMIC_DAY_NOTIFICATION_TIME=time(18,45)
+LOG=logging.getLogger(__name__)
 
 class HijriCalendar:
  def __init__(self,db):self.db=db
  def _invalidate_future_occurrences(self):
   # Anchor changes can alter White Days and both Hijri date notifications.
   # Sent deliveries remain immutable; the schedule job recreates valid rows.
-  if hasattr(self.db,"cancel_future_deliveries"):
-   for user in self.db.all_users():
-    self.db.cancel_future_deliveries(user["chat_id"],("reminder","daily_hijri","islamic_new_day"))
+  if hasattr(self.db,"cancel_future_hijri_deliveries"):
+   try:
+    cancelled=self.db.cancel_future_hijri_deliveries()
+    LOG.info("[notification-queue] Hijri invalidation cancelled=%d",cancelled)
+   except Exception:
+    LOG.exception("[notification-queue] Hijri invalidation failed")
+    raise
   self.db.set_state("notification_schedule_dirty","1")
- def set_anchor(self,month,start_date,source="admin"):
+ def set_anchor(self,month,start_date,source="admin",invalidate=True):
   month=self.find_month(month)
   date.fromisoformat(start_date);get_next_month(month)
   self.db.set_state("hijri_month",month)
@@ -23,7 +29,7 @@ class HijriCalendar:
   self.db.set_state("hijri_source",source)
   self.db.set_state("calendar_status","confirmed")
   self.db.set_state("last_confirmed_at",datetime.now(LAGOS).isoformat())
-  self._invalidate_future_occurrences()
+  if invalidate:self._invalidate_future_occurrences()
  def find_month(self,name):
   wanted=normalize(str(name))
   for month in MONTHS:
@@ -97,7 +103,7 @@ class HijriCalendar:
    length=(date.fromisoformat(gregorian)-date.fromisoformat(previous_start)).days
    if 29<=length<=30:
     self.db.set_state("hijri_month_days",str(length))
-  self.set_anchor(month,gregorian,source)
+  self.set_anchor(month,gregorian,source,invalidate=False)
   self.db.set_state("hijri_year",str(year))
   self.db.set_state("calendar_source",source)
   self.db.set_state("last_confirmed_by",str(administrator_id or ""))
@@ -129,6 +135,7 @@ class HijriCalendar:
   self.db.set_state("last_confirmed_at",datetime.now(LAGOS).isoformat())
   self.db.set_state("last_confirmed_by",str(administrator_id or ""))
   self.db.set_state("last_correction_reason",reason)
+  self._invalidate_future_occurrences()
   new_pair=f"{day} {month} {year} AH / {gregorian.isoformat()}"
   if hasattr(self.db,"add_calendar_audit"):
    self.db.add_calendar_audit(administrator_id,previous_pair,new_pair,reason,source,None)

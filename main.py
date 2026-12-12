@@ -15,6 +15,28 @@ from storage import create_database
 from web import ApplicationServer, make_handler
 
 BASE_DIR = Path(__file__).resolve().parent
+_startup_precompute_lock = threading.Lock()
+_startup_precomputed = False
+
+
+def precompute_notifications_on_startup(service):
+    """Best-effort, once-per-process queue warmup after database init."""
+    global _startup_precomputed
+    with _startup_precompute_lock:
+        if _startup_precomputed:
+            return None
+        _startup_precomputed = True
+    try:
+        summary = service.reconcile_notification_schedule(trigger="startup")
+        logging.getLogger(__name__).info(
+            "[notification-queue] startup precompute result=%s", summary)
+        return summary
+    except Exception:
+        # The schedule cron will retry.  A transient queue warmup failure must
+        # not take down webhook handling or make the deployment unavailable.
+        logging.getLogger(__name__).exception(
+            "[notification-queue] startup precompute failed; schedule cron will retry")
+        return None
 
 
 def load_simple_env(path: Path) -> None:
@@ -67,6 +89,8 @@ def main() -> int:
     db = create_database(migrate=not bool(args.job))
     service = MonitorService(
         db=db, recover_calendar=not bool(args.job) or args.job == "calendar")
+    if not args.job and not args.set_anchor and not args.setup_webhook and not args.webhook_status and not args.delete_webhook:
+        precompute_notifications_on_startup(service)
     if service.telegram.token and not args.job:
         service.telegram.set_my_commands([
             ("date", "Today's Hijri and Gregorian date"),

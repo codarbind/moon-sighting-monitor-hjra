@@ -89,13 +89,15 @@ class MonitorService:
                           result="SENT", message=f"{kind}:{event} chat={chat}")
         return True
 
-    def reconcile_notification_schedule(self, now=None):
+    def reconcile_notification_schedule(self, now=None, *, trigger="schedule_cron"):
         """Persist the bounded notification horizon; never called by dispatch.
 
         This is deliberately the only path that reads users/preferences for
         recurring notifications.  The minute cron consumes these rows only.
         """
-        now = now or datetime.now(timezone.utc)
+        started_at = datetime.now(timezone.utc)
+        started = time.monotonic()
+        now = now or started_at
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         horizon = max(1, int(os.getenv("NOTIFICATION_SCHEDULING_HORIZON_HOURS", "48")))
@@ -164,15 +166,37 @@ class MonitorService:
                                 "Tomorrow is the 14th of the Hijri month, followed by the 15th.\nMay Allah accept your fasting and worship."
                                 if day == 13 else "Assalamu Alaikum.\n\nTomorrow is the 15th of the Hijri month, the final White Day.\nYou may fast tomorrow if you wish.\nMay Allah accept your fasting and worship.")
                         add("reminder", f"{current['month']}:{current['start_date']}:{day}", user, white_at, text)
-        return self.db.schedule_deliveries(rows)
+        self.db.schedule_deliveries(rows)
+        summary = dict(getattr(self.db, "last_notification_schedule_summary", {}))
+        summary.setdefault("generated", len(rows))
+        by_kind = {}
+        for row in rows:
+            by_kind[row[0]] = by_kind.get(row[0], 0) + 1
+        summary.update({"trigger": trigger, "horizon_hours": horizon,
+                        "started_at": started_at.isoformat(),
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                        "kinds": by_kind, "status": "success"})
+        self.last_notification_precompute_summary = summary
+        LOG.info("[notification-queue] precompute completed trigger=%s horizon_hours=%d generated=%d inserted=%d updated=%d unchanged=%d cancelled=%d duration_ms=%d status=success kinds=%s",
+                 trigger, horizon, summary["generated"], summary.get("inserted", 0),
+                 summary.get("updated", 0), summary.get("unchanged", 0),
+                 summary.get("cancelled", 0), summary["duration_ms"], by_kind)
+        return summary
 
     def dispatch_due_notifications(self, now=None):
         """Send one leased batch.  No user, preference, or calendar queries occur here."""
+        started = time.monotonic()
+        LOG.info("[notification-queue] dispatch started")
         claimed = self.db.claim_due_deliveries(now)
+        claim_duration = round((time.monotonic() - started) * 1000)
         outcomes = []
+        failed = exhausted = 0
         for row in claimed:
             try:
                 payload = json.loads(row.get("payload") or "{}")
+                if not isinstance(payload.get("text"), str) or not payload["text"]:
+                    raise ValueError("invalid notification payload")
                 markup = payload.get("reply_markup")
                 if row["kind"] in {"reminder", "worship_reminder", "islamic_new_day"}:
                     buttons = list((markup or {}).get("inline_keyboard", []))
@@ -182,15 +206,25 @@ class MonitorService:
                     self.telegram.send(row["chat_id"], payload["text"])
                 else:
                     self.telegram.send(row["chat_id"], payload["text"], markup)
-                outcomes.append((row["kind"], row["event_key"], row["chat_id"], True, None))
+                outcomes.append((row["kind"], row["event_key"], row["chat_id"], True, None,
+                                 None, row.get("lease_until")))
             except Exception as exc:
-                LOG.warning("Queued Telegram delivery failed: %s", exc)
+                failed += 1
+                LOG.warning("[notification-queue] delivery failed kind=%s event_key=%s: %s",
+                            row["kind"], row["event_key"], exc)
                 base = max(1, int(os.getenv("NOTIFICATION_RETRY_BASE_SECONDS", "60")))
                 delay = min(base * (2 ** max(0, row["attempt_count"] - 1)),
                             max(base, int(os.getenv("NOTIFICATION_RETRY_MAX_SECONDS", "3600"))))
+                if row["attempt_count"] >= max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5"))):
+                    exhausted += 1
                 outcomes.append((row["kind"], row["event_key"], row["chat_id"], False,
-                                 "TELEGRAM_ERROR", (now or datetime.now(timezone.utc)) + timedelta(seconds=delay)))
+                                 "TELEGRAM_ERROR", (now or datetime.now(timezone.utc)) + timedelta(seconds=delay),
+                                 row.get("lease_until")))
         self.db.complete_deliveries(outcomes, now)
+        LOG.info("[notification-queue] dispatch completed claimed=%d batch_size=%d claim_duration_ms=%d delivered=%d failed=%d retry=%d exhausted=%d duration_ms=%d",
+                 len(claimed), int(os.getenv("NOTIFICATION_BATCH_SIZE", "50")), claim_duration,
+                 len(claimed) - failed, failed, failed - exhausted, exhausted,
+                 round((time.monotonic() - started) * 1000))
         return len(claimed)
 
     @staticmethod

@@ -667,9 +667,33 @@ class Database:
         now = self.now()
         rows = [tuple(item) + ("",) if len(tuple(item)) == 5 else tuple(item)
                 for item in deliveries]
+        summary = {"generated": len(rows), "inserted": 0, "updated": 0,
+                   "unchanged": 0, "cancelled": 0}
         if not rows:
+            self.last_notification_schedule_summary = summary
             return 0
         with self.lock, self.conn:
+            # One set lookup lets reconciliation report useful counts without
+            # rewriting every active occurrence on each run.
+            existing = {}
+            # Keep SQLite's bound-variable limit intact for large audiences.
+            for chunk_start in range(0, len(rows), 250):
+                chunk = rows[chunk_start:chunk_start + 250]
+                clauses = " OR ".join("(kind=? AND event_key=? AND chat_id=?)" for _ in chunk)
+                existing.update({
+                    (row["kind"], row["event_key"], row["chat_id"]): row
+                    for row in self.conn.execute(
+                        "SELECT kind,event_key,chat_id,status FROM deliveries WHERE " + clauses,
+                        [value for row in chunk for value in row[:3]]).fetchall()
+                })
+            for row in rows:
+                prior = existing.get(row[:3])
+                if prior is None:
+                    summary["inserted"] += 1
+                elif prior["status"] in ("cancelled", "skipped"):
+                    summary["updated"] += 1
+                else:
+                    summary["unchanged"] += 1
             self.conn.executemany(
                 """INSERT INTO deliveries
                 (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient,payload,created_at,updated_at)
@@ -683,6 +707,7 @@ class Database:
                 WHERE deliveries.status IN ('cancelled','skipped')""",
                 [row + (now, now) for row in rows],
             )
+        self.last_notification_schedule_summary = summary
         return len(rows)
 
     def claim_due_deliveries(self, now=None, batch_size=None, lease_seconds=None):
@@ -708,7 +733,13 @@ class Database:
                     attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
                     [(now_text, lease.isoformat(), now_text) + key for key in keys])
-            return [dict(row) for row in rows]
+            claimed = []
+            for row in rows:
+                row = dict(row)
+                row["attempt_count"] += 1
+                row["lease_until"] = lease.isoformat()
+                claimed.append(row)
+            return claimed
 
     def complete_deliveries(self, outcomes, now=None):
         """Persist a dispatch batch in two bulk statements."""
@@ -718,15 +749,32 @@ class Database:
         sent = [item for item in outcomes if item[3]]
         failed = [item for item in outcomes if not item[3]]
         with self.lock, self.conn:
-            if sent:
-                self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,
-                    lease_until='',error_code=NULL,updated_at=? WHERE kind=? AND event_key=? AND chat_id=?""",
-                    [(now_text, now_text, now_text, *item[:3]) for item in sent])
-            if failed:
-                self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',
-                    next_attempt_at=?,error_code=?,updated_at=? WHERE kind=? AND event_key=? AND chat_id=?""",
-                    [(now_text, (item[5].isoformat() if len(item) > 5 and hasattr(item[5], "isoformat") else (item[5] if len(item) > 5 else now_text)),
-                      item[4] or 'TELEGRAM_ERROR', now_text, *item[:3]) for item in failed])
+            # Current queue callers include the lease token.  executemany
+            # preserves batch writes while rejecting stale workers atomically.
+            guarded_sent = [item for item in sent if len(item) > 6 and item[6]]
+            legacy_sent = [item for item in sent if item not in guarded_sent]
+            guarded_failed = [item for item in failed if len(item) > 6 and item[6]]
+            legacy_failed = [item for item in failed if item not in guarded_failed]
+            if guarded_sent:
+                self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
+                    WHERE kind=? AND event_key=? AND chat_id=? AND status='pending' AND lease_until=?""",
+                    [(now_text, now_text, now_text, *item[:3], item[6]) for item in guarded_sent])
+            if legacy_sent:
+                self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
+                    WHERE kind=? AND event_key=? AND chat_id=?""",
+                    [(now_text, now_text, now_text, *item[:3]) for item in legacy_sent])
+            def failure_params(item, guarded):
+                retry = item[5].isoformat() if len(item) > 5 and hasattr(item[5], "isoformat") else (item[5] if len(item) > 5 else now_text)
+                values = (now_text, retry, item[4] or 'TELEGRAM_ERROR', now_text, *item[:3])
+                return values + ((item[6],) if guarded else ())
+            if guarded_failed:
+                self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
+                    WHERE kind=? AND event_key=? AND chat_id=? AND status='pending' AND lease_until=?""",
+                    [failure_params(item, True) for item in guarded_failed])
+            if legacy_failed:
+                self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
+                    WHERE kind=? AND event_key=? AND chat_id=?""",
+                    [failure_params(item, False) for item in legacy_failed])
 
     def cancel_future_deliveries(self, chat_id, kinds=None, now=None):
         now_text = (now or datetime.now(timezone.utc)).isoformat()
@@ -738,6 +786,20 @@ class Database:
             params.extend(kinds)
         with self.lock, self.conn:
             return self.conn.execute(query, params).rowcount
+
+    def cancel_future_hijri_deliveries(self, now=None):
+        """Invalidate Hijri-derived occurrences in one statement.
+
+        Calendar anchor changes affect every recipient, so iterating users here
+        created an avoidable N-update storm.
+        """
+        now_text = (now or datetime.now(timezone.utc)).isoformat()
+        with self.lock, self.conn:
+            return self.conn.execute(
+                """UPDATE deliveries SET status='cancelled',updated_at=?
+                WHERE status IN ('scheduled','failed') AND scheduled_at>?
+                  AND kind IN ('reminder','daily_hijri','islamic_new_day')""",
+                (now_text, now_text)).rowcount
 
     def claim_delivery(self, kind, event, chat_id, scheduled_at=None, recipient=""):
         now = datetime.now(timezone.utc)

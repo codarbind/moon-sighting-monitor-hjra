@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from service import MonitorService
 from storage import Database
+import main
 
 
 class NotificationQueueTests(unittest.TestCase):
@@ -45,6 +46,36 @@ class NotificationQueueTests(unittest.TestCase):
              patch.object(service.telegram, "send", return_value={"ok": True}) as send:
             self.assertEqual(1, service.dispatch_due_notifications())
         send.assert_called_once()
+
+    def test_stale_worker_completion_cannot_overwrite_reclaimed_lease(self):
+        self._schedule("stale")
+        first = self.db.claim_due_deliveries()[0]
+        self.db.conn.execute("UPDATE deliveries SET lease_until=?", (
+            (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),))
+        second = self.db.claim_due_deliveries()[0]
+        self.db.complete_deliveries([(
+            first["kind"], first["event_key"], first["chat_id"], True, None,
+            None, first["lease_until"])])
+        row = self.db.conn.execute("SELECT status,lease_until FROM deliveries").fetchone()
+        self.assertEqual("pending", row["status"])
+        self.assertEqual(second["lease_until"], row["lease_until"])
+
+    def test_startup_precompute_runs_once_per_process(self):
+        class FakeService:
+            def __init__(self):
+                self.triggers = []
+            def reconcile_notification_schedule(self, **kwargs):
+                self.triggers.append(kwargs["trigger"])
+                return {"status": "success"}
+        service = FakeService()
+        original = main._startup_precomputed
+        try:
+            main._startup_precomputed = False
+            self.assertEqual({"status": "success"}, main.precompute_notifications_on_startup(service))
+            self.assertIsNone(main.precompute_notifications_on_startup(service))
+            self.assertEqual(["startup"], service.triggers)
+        finally:
+            main._startup_precomputed = original
 
 
 if __name__ == "__main__":

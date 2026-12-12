@@ -453,7 +453,7 @@ class PostgresDatabase(Database):
                 UPDATE deliveries d SET status='pending',attempt_count=d.attempt_count+1,
                   attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
                 FROM due WHERE (d.kind,d.event_key,d.chat_id)=(due.kind,due.event_key,due.chat_id)
-                RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count""",
+                RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count,d.lease_until""",
                 (now_text, now_text, now_text, attempts, batch_size, now_text,
                  lease.isoformat(), now_text)).fetchall()
             return [dict(row) for row in rows]

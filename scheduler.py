@@ -31,6 +31,21 @@ def run_job(service, name, now=None):
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    # Delivery ownership is per occurrence: PostgreSQL's row-level
+    # SKIP LOCKED claim is the coordination mechanism.  A coarse scheduler
+    # lock here caused healthy concurrent dispatchers to do no work.
+    if name == "notifications":
+        if hasattr(service, "dispatch_due_notifications"):
+            service.dispatch_due_notifications(now)
+        else:  # compatibility for older service integrations
+            for task, task_now in ((service.reminders, now.astimezone(LAGOS)),
+                                   (service.worship_reminders, now),
+                                   (service.daily_broadcasts_at, now.astimezone(LAGOS))):
+                try:
+                    task(task_now)
+                except Exception:
+                    LOG.exception("Notification task %s failed", task.__name__)
+        return True
     holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4()}"
     if not service.db.claim_scheduler_lock(
             name, holder, (now + timedelta(seconds=_lease_seconds())).isoformat(),
@@ -38,23 +53,9 @@ def run_job(service, name, now=None):
         LOG.info("Scheduled job %s is already running elsewhere", name)
         return False
     try:
-        if name == "notifications":
-            # This hot path performs exactly one bounded claim (and, when
-            # work exists, one batched completion).  It must not scan users or
-            # reconstruct calendar/reminder occurrences.
-            if hasattr(service, "dispatch_due_notifications"):
-                service.dispatch_due_notifications(now)
-            else:  # compatibility for older service integrations
-                for task, task_now in ((service.reminders, now.astimezone(LAGOS)),
-                                       (service.worship_reminders, now),
-                                       (service.daily_broadcasts_at, now.astimezone(LAGOS))):
-                    try:
-                        task(task_now)
-                    except Exception:
-                        LOG.exception("Notification task %s failed", task.__name__)
-        elif name == "schedule":
+        if name == "schedule":
             if hasattr(service, "reconcile_notification_schedule"):
-                service.reconcile_notification_schedule(now)
+                service.reconcile_notification_schedule(now, trigger="schedule_cron")
             else:
                 service._sync_daily_notification_schedule(now)
         elif name == "month-end":
