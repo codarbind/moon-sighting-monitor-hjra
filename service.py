@@ -187,12 +187,19 @@ class MonitorService:
     def dispatch_due_notifications(self, now=None):
         """Send one leased batch.  No user, preference, or calendar queries occur here."""
         started = time.monotonic()
-        LOG.info("[notification-queue] dispatch started")
+        dispatch_now = now or datetime.now(timezone.utc)
+        if dispatch_now.tzinfo is None:
+            dispatch_now = dispatch_now.replace(tzinfo=timezone.utc)
+        LOG.info("notification.dispatch.batch.started now_utc=%s", dispatch_now.isoformat())
         claimed = self.db.claim_due_deliveries(now)
         claim_duration = round((time.monotonic() - started) * 1000)
+        if not claimed:
+            LOG.debug("notification.dispatch.batch.empty claim_duration_ms=%d", claim_duration)
         outcomes = []
         failed = exhausted = 0
         for row in claimed:
+            fields = (row["kind"], row["event_key"], row["chat_id"], row["attempt_count"])
+            LOG.info("notification.dispatch.send.started kind=%s event_key=%s chat_id=%s attempt_count=%s", *fields)
             try:
                 payload = json.loads(row.get("payload") or "{}")
                 if not isinstance(payload.get("text"), str) or not payload["text"]:
@@ -206,22 +213,38 @@ class MonitorService:
                     self.telegram.send(row["chat_id"], payload["text"])
                 else:
                     self.telegram.send(row["chat_id"], payload["text"], markup)
+                LOG.info("notification.dispatch.send.succeeded kind=%s event_key=%s chat_id=%s attempt_count=%s", *fields)
                 outcomes.append((row["kind"], row["event_key"], row["chat_id"], True, None,
                                  None, row.get("lease_until")))
-            except Exception as exc:
+            except Exception:
                 failed += 1
-                LOG.warning("[notification-queue] delivery failed kind=%s event_key=%s: %s",
-                            row["kind"], row["event_key"], exc)
+                LOG.exception("notification.dispatch.send.failed kind=%s event_key=%s chat_id=%s attempt_count=%s",
+                              *fields)
                 base = max(1, int(os.getenv("NOTIFICATION_RETRY_BASE_SECONDS", "60")))
                 delay = min(base * (2 ** max(0, row["attempt_count"] - 1)),
                             max(base, int(os.getenv("NOTIFICATION_RETRY_MAX_SECONDS", "3600"))))
-                if row["attempt_count"] >= max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5"))):
+                terminal = row["attempt_count"] >= max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
+                next_retry = dispatch_now + timedelta(seconds=delay)
+                if terminal:
                     exhausted += 1
+                    LOG.warning("notification.dispatch.retry_limit_reached kind=%s event_key=%s chat_id=%s attempt_count=%s",
+                                *fields)
+                else:
+                    LOG.info("notification.dispatch.retry_scheduled kind=%s event_key=%s chat_id=%s attempt_count=%s next_retry_utc=%s",
+                             *fields, next_retry.isoformat())
                 outcomes.append((row["kind"], row["event_key"], row["chat_id"], False,
-                                 "TELEGRAM_ERROR", (now or datetime.now(timezone.utc)) + timedelta(seconds=delay),
+                                 "TELEGRAM_ERROR", next_retry,
                                  row.get("lease_until")))
-        self.db.complete_deliveries(outcomes, now)
-        LOG.info("[notification-queue] dispatch completed claimed=%d batch_size=%d claim_duration_ms=%d delivered=%d failed=%d retry=%d exhausted=%d duration_ms=%d",
+        try:
+            self.db.complete_deliveries(outcomes, dispatch_now)
+        except Exception:
+            LOG.exception("notification.dispatch.outcome_persistence.failed outcomes=%d", len(outcomes))
+            raise
+        for row, outcome in zip(claimed, outcomes):
+            LOG.info("notification.dispatch.outcome_persisted kind=%s event_key=%s chat_id=%s attempt_count=%s status=%s",
+                     row["kind"], row["event_key"], row["chat_id"], row["attempt_count"],
+                     "sent" if outcome[3] else "failed")
+        LOG.info("notification.dispatch.batch.succeeded claimed=%d batch_size=%d claim_duration_ms=%d delivered=%d failed=%d retry=%d exhausted=%d duration_ms=%d",
                  len(claimed), int(os.getenv("NOTIFICATION_BATCH_SIZE", "50")), claim_duration,
                  len(claimed) - failed, failed, failed - exhausted, exhausted,
                  round((time.monotonic() - started) * 1000))

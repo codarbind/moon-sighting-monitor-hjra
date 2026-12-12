@@ -294,14 +294,23 @@ class Database:
         return datetime.now(timezone.utc).isoformat()
 
     def set_state(self, k, v):
-        with self.lock:
-            with self.conn:
-                self.conn.execute(
-                    "INSERT INTO state VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-                    (k, v, self.now()))
-            # Only expose the new value after the transaction has committed,
-            # while still excluding readers from an old-cache/new-DB gap.
-            self._cache_state(k, v)
+        started = time.monotonic()
+        logger.info("storage.state.write.started key=%s destination=database", k)
+        try:
+            with self.lock:
+                with self.conn:
+                    self.conn.execute(
+                        "INSERT INTO state VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                        (k, v, self.now()))
+                # Only expose the new value after the transaction has committed,
+                # while still excluding readers from an old-cache/new-DB gap.
+                self._cache_state(k, v)
+            logger.info("storage.state.write.succeeded key=%s destination=database duration_ms=%d",
+                        k, round((time.monotonic() - started) * 1000))
+        except Exception:
+            logger.exception("storage.state.write.failed key=%s destination=database duration_ms=%d",
+                             k, round((time.monotonic() - started) * 1000))
+            raise
 
     def get_state(self, k, *, fresh=False):
         """Return a state value, optionally bypassing the process-local cache.
@@ -311,44 +320,74 @@ class Database:
         successful query; a database error is propagated and leaves the old
         entry untouched.
         """
-        with self.lock:
-            self._state_cache_stats["get_calls"] += 1
-            if fresh:
-                self._state_cache_stats["fresh_reads"] += 1
-            else:
-                cached = self._state_cache.get(k)
-                if cached is not None:
-                    value, expires_at = cached
-                    if expires_at is None or time.monotonic() < expires_at:
-                        self._state_cache_stats["hits"] += 1
-                        return value
-                    del self._state_cache[k]
-            self._state_cache_stats["misses"] += 1
-            self._state_cache_stats["queries"] += 1
-            row = self.conn.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
-            value = row["value"] if row else None
-            # Cache None too: absent keys are often checked on every tick.
-            self._cache_state(k, value)
-            return value
+        started = time.monotonic()
+        try:
+            with self.lock:
+                self._state_cache_stats["get_calls"] += 1
+                if fresh:
+                    self._state_cache_stats["fresh_reads"] += 1
+                else:
+                    cached = self._state_cache.get(k)
+                    if cached is not None:
+                        value, expires_at = cached
+                        if expires_at is None or time.monotonic() < expires_at:
+                            self._state_cache_stats["hits"] += 1
+                            logger.info("storage.state.read.succeeded key=%s source=memory_cache cache_hit=true found=%s duration_ms=%d",
+                                        k, value is not None, round((time.monotonic() - started) * 1000))
+                            return value
+                        del self._state_cache[k]
+                self._state_cache_stats["misses"] += 1
+                self._state_cache_stats["queries"] += 1
+                logger.info("storage.state.read.cache_miss key=%s source=memory_cache fresh=%s database_fallback=true",
+                            k, fresh)
+                row = self.conn.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
+                value = row["value"] if row else None
+                # Cache None too: absent keys are often checked on every tick.
+                self._cache_state(k, value)
+                logger.info("storage.state.read.succeeded key=%s source=database cache_hit=false found=%s duration_ms=%d",
+                            k, value is not None, round((time.monotonic() - started) * 1000))
+                return value
+        except Exception:
+            logger.exception("storage.state.read.failed key=%s duration_ms=%d", k,
+                             round((time.monotonic() - started) * 1000))
+            raise
 
     def delete_state(self, k):
         """Delete a state key and invalidate its local cached value."""
-        with self.lock:
-            with self.conn:
-                self.conn.execute("DELETE FROM state WHERE key=?", (k,))
-            self._state_cache.pop(k, None)
-            self._state_cache_stats["invalidations"] += 1
+        started = time.monotonic()
+        logger.info("storage.state.delete.started key=%s", k)
+        try:
+            with self.lock:
+                with self.conn:
+                    affected = self.conn.execute("DELETE FROM state WHERE key=?", (k,)).rowcount
+                invalidated = int(k in self._state_cache)
+                self._state_cache.pop(k, None)
+                self._state_cache_stats["invalidations"] += invalidated
+            logger.info("storage.state.delete.succeeded key=%s affected_rows=%d cache_invalidated=%d duration_ms=%d",
+                        k, affected, invalidated, round((time.monotonic() - started) * 1000))
+        except Exception:
+            logger.exception("storage.state.delete.failed key=%s duration_ms=%d", k,
+                             round((time.monotonic() - started) * 1000))
+            raise
 
     def invalidate_state_cache(self, k=None):
         """Discard one key (or all keys) after an external state update."""
-        with self.lock:
-            if k is None:
-                invalidated = len(self._state_cache)
-                self._state_cache.clear()
-            else:
-                invalidated = int(k in self._state_cache)
-                self._state_cache.pop(k, None)
-            self._state_cache_stats["invalidations"] += invalidated
+        try:
+            with self.lock:
+                if k is None:
+                    invalidated = len(self._state_cache)
+                    self._state_cache.clear()
+                    scope = "all"
+                else:
+                    invalidated = int(k in self._state_cache)
+                    self._state_cache.pop(k, None)
+                    scope = "key"
+                self._state_cache_stats["invalidations"] += invalidated
+            logger.info("storage.state.cache_invalidated scope=%s key=%s entries=%d", scope, k, invalidated)
+            return invalidated
+        except Exception:
+            logger.exception("storage.state.cache_invalidation_failed scope=%s key=%s", "all" if k is None else "key", k)
+            raise
 
     def log(self, level, message):
         with self.lock, self.conn:
@@ -664,6 +703,7 @@ class Database:
         A row is ``(kind, event_key, chat_id, scheduled_at, recipient, payload)``.
         The five-field form remains supported for older callers.
         """
+        started = time.monotonic()
         now = self.now()
         rows = [tuple(item) + ("",) if len(tuple(item)) == 5 else tuple(item)
                 for item in deliveries]
@@ -671,43 +711,54 @@ class Database:
                    "unchanged": 0, "cancelled": 0}
         if not rows:
             self.last_notification_schedule_summary = summary
+            logger.info("notification.persistence.schedule.empty generated=0 duration_ms=%d",
+                        round((time.monotonic() - started) * 1000))
             return 0
-        with self.lock, self.conn:
-            # One set lookup lets reconciliation report useful counts without
-            # rewriting every active occurrence on each run.
-            existing = {}
-            # Keep SQLite's bound-variable limit intact for large audiences.
-            for chunk_start in range(0, len(rows), 250):
-                chunk = rows[chunk_start:chunk_start + 250]
-                clauses = " OR ".join("(kind=? AND event_key=? AND chat_id=?)" for _ in chunk)
-                existing.update({
-                    (row["kind"], row["event_key"], row["chat_id"]): row
-                    for row in self.conn.execute(
-                        "SELECT kind,event_key,chat_id,status FROM deliveries WHERE " + clauses,
-                        [value for row in chunk for value in row[:3]]).fetchall()
-                })
-            for row in rows:
-                prior = existing.get(row[:3])
-                if prior is None:
-                    summary["inserted"] += 1
-                elif prior["status"] in ("cancelled", "skipped"):
-                    summary["updated"] += 1
-                else:
-                    summary["unchanged"] += 1
-            self.conn.executemany(
-                """INSERT INTO deliveries
-                (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient,payload,created_at,updated_at)
-                VALUES(?,?,?,?,'scheduled',0,?,?,?,?)
-                ON CONFLICT(kind,event_key,chat_id) DO UPDATE SET
-                    scheduled_at=excluded.scheduled_at,
-                    recipient=excluded.recipient,
-                    payload=excluded.payload,
-                    updated_at=excluded.updated_at,
-                    status='scheduled'
-                WHERE deliveries.status IN ('cancelled','skipped')""",
-                [row + (now, now) for row in rows],
-            )
+        logger.info("notification.persistence.schedule.started generated=%d", len(rows))
+        try:
+            with self.lock, self.conn:
+                # One set lookup lets reconciliation report useful counts without
+                # rewriting every active occurrence on each run.
+                existing = {}
+                # Keep SQLite's bound-variable limit intact for large audiences.
+                for chunk_start in range(0, len(rows), 250):
+                    chunk = rows[chunk_start:chunk_start + 250]
+                    clauses = " OR ".join("(kind=? AND event_key=? AND chat_id=?)" for _ in chunk)
+                    existing.update({
+                        (row["kind"], row["event_key"], row["chat_id"]): row
+                        for row in self.conn.execute(
+                            "SELECT kind,event_key,chat_id,status FROM deliveries WHERE " + clauses,
+                            [value for row in chunk for value in row[:3]]).fetchall()
+                    })
+                for row in rows:
+                    prior = existing.get(row[:3])
+                    if prior is None:
+                        summary["inserted"] += 1
+                    elif prior["status"] in ("cancelled", "skipped"):
+                        summary["updated"] += 1
+                    else:
+                        summary["unchanged"] += 1
+                self.conn.executemany(
+                    """INSERT INTO deliveries
+                    (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient,payload,created_at,updated_at)
+                    VALUES(?,?,?,?,'scheduled',0,?,?,?,?)
+                    ON CONFLICT(kind,event_key,chat_id) DO UPDATE SET
+                        scheduled_at=excluded.scheduled_at,
+                        recipient=excluded.recipient,
+                        payload=excluded.payload,
+                        updated_at=excluded.updated_at,
+                        status='scheduled'
+                    WHERE deliveries.status IN ('cancelled','skipped')""",
+                    [row + (now, now) for row in rows],
+                )
+        except Exception:
+            logger.exception("notification.persistence.schedule.failed generated=%d duration_ms=%d", len(rows),
+                             round((time.monotonic() - started) * 1000))
+            raise
         self.last_notification_schedule_summary = summary
+        logger.info("notification.persistence.schedule.succeeded generated=%d inserted=%d updated=%d unchanged=%d duration_ms=%d",
+                    len(rows), summary["inserted"], summary["updated"], summary["unchanged"],
+                    round((time.monotonic() - started) * 1000))
         return len(rows)
 
     def claim_due_deliveries(self, now=None, batch_size=None, lease_seconds=None):
@@ -720,61 +771,89 @@ class Database:
         batch_size = max(1, int(batch_size or os.getenv("NOTIFICATION_BATCH_SIZE", "50")))
         lease = now + timedelta(seconds=max(30, int(lease_seconds or os.getenv("NOTIFICATION_LEASE_SECONDS", "300"))))
         max_attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
-        with self.lock, self.conn:
-            rows = self.conn.execute("""SELECT kind,event_key,chat_id,scheduled_at,recipient,payload,attempt_count
+        started = time.monotonic()
+        logger.info("notification.persistence.claim.started now_utc=%s batch_size=%d max_attempts=%d",
+                    now_text, batch_size, max_attempts)
+        try:
+            with self.lock, self.conn:
+                rows = self.conn.execute("""SELECT kind,event_key,chat_id,scheduled_at,recipient,payload,attempt_count
                 FROM deliveries WHERE scheduled_at<>'' AND scheduled_at<=?
                 AND ((status='scheduled') OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=?))
                      OR (status='pending' AND lease_until<>'' AND lease_until<=?))
                 AND attempt_count<? ORDER BY scheduled_at,kind,event_key,chat_id LIMIT ?""",
-                (now_text, now_text, now_text, max_attempts, batch_size)).fetchall()
-            keys = [(row["kind"], row["event_key"], row["chat_id"]) for row in rows]
-            if keys:
-                self.conn.executemany("""UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
+                    (now_text, now_text, now_text, max_attempts, batch_size)).fetchall()
+                keys = [(row["kind"], row["event_key"], row["chat_id"]) for row in rows]
+                if keys:
+                    self.conn.executemany("""UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
                     attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
-                    [(now_text, lease.isoformat(), now_text) + key for key in keys])
-            claimed = []
-            for row in rows:
-                row = dict(row)
-                row["attempt_count"] += 1
-                row["lease_until"] = lease.isoformat()
-                claimed.append(row)
-            return claimed
+                        [(now_text, lease.isoformat(), now_text) + key for key in keys])
+                claimed = []
+                for row in rows:
+                    row = dict(row)
+                    row["attempt_count"] += 1
+                    row["lease_until"] = lease.isoformat()
+                    claimed.append(row)
+        except Exception:
+            logger.exception("notification.persistence.claim.failed now_utc=%s batch_size=%d max_attempts=%d duration_ms=%d",
+                             now_text, batch_size, max_attempts, round((time.monotonic() - started) * 1000))
+            raise
+        identifiers = [(row["kind"], row["event_key"], row["chat_id"]) for row in claimed]
+        level = logging.INFO if claimed else logging.DEBUG
+        logger.log(level, "notification.persistence.claim.succeeded now_utc=%s batch_size=%d max_attempts=%d eligible_rows_observed=%d claimed_rows=%d empty=%s identifiers=%s duration_ms=%d",
+                   now_text, batch_size, max_attempts, len(claimed), len(claimed), not bool(claimed), identifiers,
+                   round((time.monotonic() - started) * 1000))
+        return claimed
 
     def complete_deliveries(self, outcomes, now=None):
         """Persist a dispatch batch in two bulk statements."""
+        started = time.monotonic()
         if not outcomes:
+            logger.info("notification.persistence.complete.empty outcomes=0 duration_ms=0")
             return
         now_text = (now or datetime.now(timezone.utc)).isoformat()
         sent = [item for item in outcomes if item[3]]
         failed = [item for item in outcomes if not item[3]]
-        with self.lock, self.conn:
-            # Current queue callers include the lease token.  executemany
-            # preserves batch writes while rejecting stale workers atomically.
-            guarded_sent = [item for item in sent if len(item) > 6 and item[6]]
-            legacy_sent = [item for item in sent if item not in guarded_sent]
-            guarded_failed = [item for item in failed if len(item) > 6 and item[6]]
-            legacy_failed = [item for item in failed if item not in guarded_failed]
-            if guarded_sent:
-                self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
+        logger.info("notification.persistence.complete.started outcomes=%d sent=%d failed=%d", len(outcomes), len(sent), len(failed))
+        affected = 0
+        try:
+            with self.lock, self.conn:
+                # Current queue callers include the lease token.  executemany
+                # preserves batch writes while rejecting stale workers atomically.
+                guarded_sent = [item for item in sent if len(item) > 6 and item[6]]
+                legacy_sent = [item for item in sent if item not in guarded_sent]
+                guarded_failed = [item for item in failed if len(item) > 6 and item[6]]
+                legacy_failed = [item for item in failed if item not in guarded_failed]
+                if guarded_sent:
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=? AND status='pending' AND lease_until=?""",
-                    [(now_text, now_text, now_text, *item[:3], item[6]) for item in guarded_sent])
-            if legacy_sent:
-                self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
+                        [(now_text, now_text, now_text, *item[:3], item[6]) for item in guarded_sent])
+                    affected += max(0, cursor.rowcount)
+                if legacy_sent:
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
-                    [(now_text, now_text, now_text, *item[:3]) for item in legacy_sent])
-            def failure_params(item, guarded):
-                retry = item[5].isoformat() if len(item) > 5 and hasattr(item[5], "isoformat") else (item[5] if len(item) > 5 else now_text)
-                values = (now_text, retry, item[4] or 'TELEGRAM_ERROR', now_text, *item[:3])
-                return values + ((item[6],) if guarded else ())
-            if guarded_failed:
-                self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
+                        [(now_text, now_text, now_text, *item[:3]) for item in legacy_sent])
+                    affected += max(0, cursor.rowcount)
+                def failure_params(item, guarded):
+                    retry = item[5].isoformat() if len(item) > 5 and hasattr(item[5], "isoformat") else (item[5] if len(item) > 5 else now_text)
+                    values = (now_text, retry, item[4] or 'TELEGRAM_ERROR', now_text, *item[:3])
+                    return values + ((item[6],) if guarded else ())
+                if guarded_failed:
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=? AND status='pending' AND lease_until=?""",
-                    [failure_params(item, True) for item in guarded_failed])
-            if legacy_failed:
-                self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
+                        [failure_params(item, True) for item in guarded_failed])
+                    affected += max(0, cursor.rowcount)
+                if legacy_failed:
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
-                    [failure_params(item, False) for item in legacy_failed])
+                        [failure_params(item, False) for item in legacy_failed])
+                    affected += max(0, cursor.rowcount)
+        except Exception:
+            logger.exception("notification.persistence.complete.failed outcomes=%d duration_ms=%d", len(outcomes),
+                             round((time.monotonic() - started) * 1000))
+            raise
+        logger.info("notification.persistence.complete.succeeded outcomes=%d affected_rows=%d duration_ms=%d",
+                    len(outcomes), affected, round((time.monotonic() - started) * 1000))
 
     def cancel_future_deliveries(self, chat_id, kinds=None, now=None):
         now_text = (now or datetime.now(timezone.utc)).isoformat()
@@ -793,13 +872,23 @@ class Database:
         Calendar anchor changes affect every recipient, so iterating users here
         created an avoidable N-update storm.
         """
+        started = time.monotonic()
         now_text = (now or datetime.now(timezone.utc)).isoformat()
-        with self.lock, self.conn:
-            return self.conn.execute(
+        logger.info("notification.persistence.cancel_hijri.started now_utc=%s", now_text)
+        try:
+            with self.lock, self.conn:
+                affected = self.conn.execute(
                 """UPDATE deliveries SET status='cancelled',updated_at=?
                 WHERE status IN ('scheduled','failed') AND scheduled_at>?
                   AND kind IN ('reminder','daily_hijri','islamic_new_day')""",
-                (now_text, now_text)).rowcount
+                    (now_text, now_text)).rowcount
+        except Exception:
+            logger.exception("notification.persistence.cancel_hijri.failed now_utc=%s duration_ms=%d", now_text,
+                             round((time.monotonic() - started) * 1000))
+            raise
+        logger.info("notification.persistence.cancel_hijri.%s affected_rows=%d duration_ms=%d",
+                    "empty" if not affected else "succeeded", affected, round((time.monotonic() - started) * 1000))
+        return affected
 
     def claim_delivery(self, kind, event, chat_id, scheduled_at=None, recipient=""):
         now = datetime.now(timezone.utc)

@@ -63,12 +63,15 @@ class _PostgresConnection:
     def executemany(self, query, params):
         self._ensure_connected()
         try:
-            return self.raw.cursor().executemany(
-                query.replace("?", "%s"), params)
+            cursor = self.raw.cursor()
+            cursor.executemany(query.replace("?", "%s"), params)
+            return cursor
         except Exception as exc:
             if self._is_connection_error(exc):
                 self._mark_connection_failed(exc)
-                return self.raw.cursor().executemany(query.replace("?", "%s"), params)
+                cursor = self.raw.cursor()
+                cursor.executemany(query.replace("?", "%s"), params)
+                return cursor
             raise
 
     def executescript(self, script):
@@ -441,19 +444,37 @@ class PostgresDatabase(Database):
         batch_size = max(1, int(batch_size or os.getenv("NOTIFICATION_BATCH_SIZE", "50")))
         lease = now + timedelta(seconds=max(30, int(lease_seconds or os.getenv("NOTIFICATION_LEASE_SECONDS", "300"))))
         attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
-        # SKIP LOCKED means concurrent cron processes get disjoint batches.
-        with self.lock, self.conn:
-            rows = self.conn.execute("""WITH due AS (
-                SELECT kind,event_key,chat_id FROM deliveries
-                WHERE scheduled_at<>'' AND scheduled_at<=?
-                  AND (status='scheduled' OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=?))
-                    OR (status='pending' AND lease_until<>'' AND lease_until<=?))
-                  AND attempt_count<? ORDER BY scheduled_at,kind,event_key,chat_id
-                FOR UPDATE SKIP LOCKED LIMIT ?)
-                UPDATE deliveries d SET status='pending',attempt_count=d.attempt_count+1,
-                  attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
-                FROM due WHERE (d.kind,d.event_key,d.chat_id)=(due.kind,due.event_key,due.chat_id)
-                RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count,d.lease_until""",
-                (now_text, now_text, now_text, attempts, batch_size, now_text,
-                 lease.isoformat(), now_text)).fetchall()
-            return [dict(row) for row in rows]
+        started = time.monotonic()
+        logger.info("notification.persistence.claim.started backend=postgres now_utc=%s batch_size=%d max_attempts=%d",
+                    now_text, batch_size, attempts)
+        # The transaction context commits the lease before this method returns;
+        # dispatch is intentionally performed by the caller after that return.
+        # SKIP LOCKED gives concurrent cron processes disjoint batches.
+        try:
+            with self.lock, self.conn:
+                rows = self.conn.execute("""WITH due AS (
+                    SELECT kind,event_key,chat_id FROM deliveries
+                    WHERE scheduled_at<>'' AND scheduled_at<=%s
+                      AND (status='scheduled' OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=%s))
+                        OR (status='pending' AND lease_until<>'' AND lease_until<=%s))
+                      AND attempt_count<%s
+                    ORDER BY scheduled_at,kind,event_key,chat_id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED)
+                    UPDATE deliveries AS d SET status='pending',attempt_count=d.attempt_count+1,
+                      attempted_at=%s,lease_until=%s,error_code=NULL,updated_at=%s
+                    FROM due WHERE (d.kind,d.event_key,d.chat_id)=(due.kind,due.event_key,due.chat_id)
+                    RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count,d.lease_until""",
+                    (now_text, now_text, now_text, attempts, batch_size, now_text,
+                     lease.isoformat(), now_text)).fetchall()
+                claimed = [dict(row) for row in rows]
+        except Exception:
+            logger.exception("notification.persistence.claim.failed backend=postgres now_utc=%s batch_size=%d max_attempts=%d duration_ms=%d",
+                             now_text, batch_size, attempts, round((time.monotonic() - started) * 1000))
+            raise
+        identifiers = [(row["kind"], row["event_key"], row["chat_id"]) for row in claimed]
+        logger.log(logging.INFO if claimed else logging.DEBUG,
+                   "notification.persistence.claim.succeeded backend=postgres now_utc=%s batch_size=%d max_attempts=%d eligible_rows_observed=%d claimed_rows=%d empty=%s identifiers=%s duration_ms=%d",
+                   now_text, batch_size, attempts, len(claimed), len(claimed), not bool(claimed), identifiers,
+                   round((time.monotonic() - started) * 1000))
+        return claimed
