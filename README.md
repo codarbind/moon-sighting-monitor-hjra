@@ -10,7 +10,7 @@ An always-running, standard-library Python service that checks the configured of
 
    `py main.py --set-anchor Shaban 2026-02-17`
 
-4. Start it: `py main.py`. For a safe one-cycle run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
+4. Start the web process: `py main.py`. Install the scheduled one-shot jobs described below. For a recovery run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
 
 ## Automatic calendar initialization
 
@@ -92,8 +92,35 @@ sudo systemctl enable --now moon-monitor
 sudo systemctl status moon-monitor
 ```
 
-Use `journalctl -u moon-monitor -f` for logs and restart with `sudo systemctl restart moon-monitor`. For Render, use the supplied `render.yaml` as a continuously running Web Service. The service
-exposes `/health` and `/telegram/webhook`, and also runs the scheduler in-process.
+Use `journalctl -u moon-monitor -f` for logs and restart with `sudo systemctl restart moon-monitor`. The web service exposes `/health` and `/telegram/webhook`; it does not run jobs in-process.
+
+### Scheduled jobs (required in production)
+
+The scheduler is intentionally external to the web workers. Apply a deployment once with
+`python main.py` first (it runs the PostgreSQL schema migration), then configure these
+commands in one scheduler service. All commands take a database-backed lease, so an
+overlap, duplicate cron delivery, or a lease left by a crash cannot run the same job twice.
+Delivery rows remain the final idempotency guard.
+
+On Linux cron, use the project virtualenv/Python path and set `CRON_TZ=Africa/Lagos`:
+
+```cron
+CRON_TZ=Africa/Lagos
+* * * * * cd /opt/moon-sighting-monitor && /usr/bin/python3 main.py --job notifications
+5 * * * * cd /opt/moon-sighting-monitor && /usr/bin/python3 main.py --job schedule
+*/5 * * * * cd /opt/moon-sighting-monitor && /usr/bin/python3 main.py --job month-end
+*/15 * * * * cd /opt/moon-sighting-monitor && /usr/bin/python3 main.py --job calendar
+*/15 18-23 * * * cd /opt/moon-sighting-monitor && /usr/bin/python3 main.py --job declarations
+```
+
+`notifications` runs once per minute to support users in different IANA timezones and the
+existing grace/recovery window. It does not poll RSS or rebuild the dashboard. The declaration
+job is bounded by its existing day-29, retry-count, and retry-time checks. Missed invocations
+recover on the next run within each job's existing grace/retry policy; no catch-up loop sends
+stale notifications. For Render, create equivalent Cron Jobs from the five commands in
+`render.yaml`, copy the database/Telegram/RSS environment variables to each (its declaration
+schedule is expressed in UTC as 17:00-22:59 for Africa/Lagos), and leave the
+web service as the sole webhook endpoint.
 
 ### CloudSync
 
@@ -107,7 +134,8 @@ SQLite extension:
 3. In the CloudSync dashboard's Database Setup, create and deploy the application
    tables with the same schema as `storage.py`: `state`, `users`, `posts`,
    `declarations`, `deliveries`, `processed_updates`, `activity`,
-   `calendar_audit`, `calendar_initializations`, and `workflow_events`. The `users`
+   `calendar_audit`, `calendar_initializations`, `workflow_events`, and
+   `scheduler_locks`. The `users`
    table must also include the additive `worship_reminders`, `sunnah_fasting_reminders`,
    `prayer_reminders`, `duha_tahajjud_reminders`, `khaf_thursday_reminders`, and
    `khaf_friday_reminders` integer columns. Enable
@@ -168,11 +196,10 @@ Production uses webhooks rather than `getUpdates` polling.
 
 ### Render
 
-The Render service must remain running continuously (not a cron request job). Run one web
-instance until database-backed scheduler locking is added; horizontal replicas can otherwise
-duplicate scheduled announcements and reminders. Webhook deliveries and notifications use
-unique database constraints for retry recovery. Restart recovery does not require an incoming
-HTTP request to keep the scheduler alive.
+Deploy the web service plus the five Cron Jobs in `render.yaml`; copy its secret environment
+variables to the jobs. Web workers can now scale independently because they never start a
+scheduler. Scheduled jobs use database leases and delivery keys to prevent overlap and duplicate
+Telegram notifications.
 
 ### State-read cache
 
@@ -184,9 +211,8 @@ actions, and `declaration_rss:*`) use the bounded
 the latest committed value can call `get_state(key, fresh=True)`; the Telegram offset and
 scheduler monitoring flag do so. No state is loaded at startup solely to populate this cache.
 
-The supported topology remains one scheduler/web instance. There is therefore no indefinite
-cross-instance cache coherency promise; do not horizontally scale this service until scheduler
-locking and shared invalidation (for example PostgreSQL `LISTEN`/`NOTIFY`) are introduced.
+State caching remains process-local. Scheduler coordination is durable through the job-lease and
+delivery tables; configuration changes are observed by the next one-shot process/job.
 `db.state_cache_stats()` and `db.log_state_cache_stats()` expose local lookup, hit, miss,
 query, invalidation, and fresh-read counters.
 

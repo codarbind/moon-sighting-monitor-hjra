@@ -20,6 +20,7 @@ from service import MonitorService
 from postgres_database import _PostgresConnection
 from telegram_api import Telegram
 from worship_reminders import due_reminders
+from scheduler import run_all, run_job
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
 
@@ -118,6 +119,32 @@ class Tests(unittest.TestCase):
   self.assertEqual(service.calendar.current(after_maghrib)["day"],30)
   self.assertEqual(service._declaration_calendar_date(after_maghrib)["day"],29)
  def test_delivery_is_idempotent(self):self.assertTrue(self.db.claim_delivery("reminder","x",7));self.assertFalse(self.db.claim_delivery("reminder","x",7))
+ def test_scheduler_lease_prevents_duplicate_and_recovers_after_expiry(self):
+  now="2026-12-10T10:00:00+00:00"
+  self.assertTrue(self.db.claim_scheduler_lock("notifications","first","2026-12-10T10:05:00+00:00",now))
+  self.assertFalse(self.db.claim_scheduler_lock("notifications","second","2026-12-10T10:06:00+00:00",now))
+  self.assertTrue(self.db.claim_scheduler_lock("notifications","second","2026-12-10T10:06:00+00:00","2026-12-10T10:05:01+00:00"))
+ def test_scheduler_job_isolated_and_idempotent_paths_are_called(self):
+  class FakeService:
+   def __init__(self,db):self.db=db;self.calls=[]
+   def reminders(self,now):self.calls.append("reminders")
+   def worship_reminders(self,now):self.calls.append("worship")
+   def daily_broadcasts_at(self,now):self.calls.append("daily")
+  service=FakeService(self.db)
+  now=datetime(2026,12,10,10,tzinfo=ZoneInfo("UTC"))
+  self.assertTrue(run_job(service,"notifications",now))
+  self.assertEqual(service.calls,["reminders","worship","daily"])
+  service.reminders=lambda now: (_ for _ in ()).throw(RuntimeError("reminder failure"))
+  self.assertTrue(run_job(service,"notifications",now))
+  self.assertIn("worship",service.calls[3:])
+  # run_all continues after an unrelated job failure.
+  service.process_month_end=lambda now: (_ for _ in ()).throw(RuntimeError("boom"))
+  service._sync_daily_notification_schedule=lambda now: None
+  service.run_calendar_initialization=lambda: None
+  service.check_declarations=lambda: None
+  results=run_all(service,now)
+  self.assertIsNone(results["month-end"])
+  self.assertIn("notifications",results)
  def test_opt_preferences(self):
   self.db.upsert_user(1,2);self.db.set_user(1,"announcements",1);self.assertEqual(len(self.db.subscribers("announcement")),1);self.db.set_user(1,"announcements",0);self.assertEqual(len(self.db.subscribers("announcement")),0)
  def test_duplicate_webhook_update(self):

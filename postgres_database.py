@@ -186,7 +186,7 @@ class _PostgresConnection:
 
 
 class PostgresDatabase(Database):
-    def __init__(self, database_url):
+    def __init__(self, database_url, *, migrate=True):
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -257,7 +257,8 @@ class PostgresDatabase(Database):
             backoff_base=backoff_base,
             backoff_max=backoff_max,
         )
-        self.init()
+        if migrate:
+            self.init()
 
     def init(self):
         """Create the current application schema on a fresh PostgreSQL database."""
@@ -311,6 +312,9 @@ class PostgresDatabase(Database):
                     attempt_count INTEGER NOT NULL DEFAULT 1,
                     error_code TEXT,
                     recipient TEXT NOT NULL DEFAULT '',
+                    payload TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '',
+                    next_attempt_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(kind, event_key, chat_id));
                 CREATE TABLE IF NOT EXISTS worship_reminder_completions(
                     user_id BIGINT NOT NULL, reminder_id TEXT NOT NULL,
@@ -355,6 +359,9 @@ class PostgresDatabase(Database):
                     telegram_update_id BIGINT, candidate_post_id TEXT,
                     attempt_number INTEGER, result TEXT, error_code TEXT,
                     duration_ms INTEGER, message TEXT);
+                CREATE TABLE IF NOT EXISTS scheduler_locks(
+                    name TEXT PRIMARY KEY, holder TEXT NOT NULL,
+                    expires_at TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_users_announcements ON users(announcements);
                 CREATE INDEX IF NOT EXISTS idx_users_reminders ON users(reminders);
             """)
@@ -396,11 +403,16 @@ class PostgresDatabase(Database):
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_deliveries_scheduled_at "
                 "ON deliveries(scheduled_at)")
+            for column in ("payload", "lease_until", "next_attempt_at", "created_at", "updated_at"):
+                self.conn.execute(
+                    f"ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS {column} TEXT NOT NULL DEFAULT ''")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_claimable ON deliveries(status,scheduled_at,lease_until)")
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
                 "ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_month_end_pending ON month_end_decisions(status,review_deadline)")
             self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(5,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(6,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("SET lock_timeout = '5s'")
 
 
@@ -418,3 +430,30 @@ class PostgresDatabase(Database):
         with self.lock:
             self.conn.execute("SELECT 1").fetchone()
             return True
+
+    def claim_due_deliveries(self, now=None, batch_size=None, lease_seconds=None):
+        """Atomically lease due rows, committing before Telegram is contacted."""
+        from datetime import datetime, timedelta, timezone
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now_text = now.isoformat()
+        batch_size = max(1, int(batch_size or os.getenv("NOTIFICATION_BATCH_SIZE", "50")))
+        lease = now + timedelta(seconds=max(30, int(lease_seconds or os.getenv("NOTIFICATION_LEASE_SECONDS", "300"))))
+        attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
+        # SKIP LOCKED means concurrent cron processes get disjoint batches.
+        with self.lock, self.conn:
+            rows = self.conn.execute("""WITH due AS (
+                SELECT kind,event_key,chat_id FROM deliveries
+                WHERE scheduled_at<>'' AND scheduled_at<=?
+                  AND (status='scheduled' OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=?))
+                    OR (status='pending' AND lease_until<>'' AND lease_until<=?))
+                  AND attempt_count<? ORDER BY scheduled_at,kind,event_key,chat_id
+                FOR UPDATE SKIP LOCKED LIMIT ?)
+                UPDATE deliveries d SET status='pending',attempt_count=d.attempt_count+1,
+                  attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
+                FROM due WHERE (d.kind,d.event_key,d.chat_id)=(due.kind,due.event_key,due.chat_id)
+                RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count""",
+                (now_text, now_text, now_text, attempts, batch_size, now_text,
+                 lease.isoformat(), now_text)).fetchall()
+            return [dict(row) for row in rows]

@@ -6,7 +6,7 @@ import threading
 import os
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -39,6 +39,9 @@ class Database:
     def _init_state_cache(self):
         """Initialise only local structures; never pre-load the state table."""
         self._state_cache = {}
+        # Process-local invalidation for the dashboard schedule projection.
+        # Durable delivery idempotency does not depend on this counter.
+        self._schedule_revision = 0
         self._state_cache_stats = {
             "get_calls": 0,
             "hits": 0,
@@ -117,6 +120,11 @@ class Database:
                     attempt_count INTEGER NOT NULL DEFAULT 1,
                     error_code TEXT,
                     recipient TEXT NOT NULL DEFAULT '',
+                    payload TEXT NOT NULL DEFAULT '',
+                    lease_until TEXT NOT NULL DEFAULT '',
+                    next_attempt_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(kind, event_key, chat_id));
                 CREATE TABLE IF NOT EXISTS worship_reminder_completions(
                     user_id INTEGER NOT NULL, reminder_id TEXT NOT NULL,
@@ -177,6 +185,9 @@ class Database:
                     error_code TEXT,
                     duration_ms INTEGER,
                     message TEXT);
+                CREATE TABLE IF NOT EXISTS scheduler_locks(
+                    name TEXT PRIMARY KEY, holder TEXT NOT NULL,
+                    expires_at TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_users_announcements ON users(announcements);
                 CREATE INDEX IF NOT EXISTS idx_users_reminders ON users(reminders);
             """)
@@ -194,6 +205,11 @@ class Database:
                 "attempt_count": "INTEGER NOT NULL DEFAULT 1",
                 "error_code": "TEXT",
                 "recipient": "TEXT NOT NULL DEFAULT ''",
+                "payload": "TEXT NOT NULL DEFAULT ''",
+                "lease_until": "TEXT NOT NULL DEFAULT ''",
+                "next_attempt_at": "TEXT NOT NULL DEFAULT ''",
+                "created_at": "TEXT NOT NULL DEFAULT ''",
+                "updated_at": "TEXT NOT NULL DEFAULT ''",
             }
             for column, definition in delivery_migrations.items():
                 if column not in delivery_columns:
@@ -202,6 +218,9 @@ class Database:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_deliveries_scheduled_at "
                 "ON deliveries(scheduled_at)")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_deliveries_claimable "
+                "ON deliveries(status,scheduled_at,lease_until)")
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
                 "ON CONFLICT(version) DO NOTHING",
@@ -264,6 +283,9 @@ class Database:
                 (self.now(),))
             self.conn.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?) ON CONFLICT(version) DO NOTHING",
+                (self.now(),))
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(6,?) ON CONFLICT(version) DO NOTHING",
                 (self.now(),))
             self.conn.commit()
 
@@ -429,6 +451,31 @@ class Database:
             elif field == "reminders":
                 self.conn.execute(
                     "UPDATE users SET fasting_reminders=? WHERE chat_id=?", (value, chat_id))
+            # Future occurrences are durable, so disabling a setting must be
+            # durable too.  Enabling is picked up by the next schedule job.
+            if field == "timezone" or not bool(value):
+                kinds = {
+                    "daily_hijri": ("daily_hijri", "islamic_new_day"),
+                    "fasting_reminders": ("reminder",),
+                    "reminders": ("reminder",),
+                    "worship_reminders": ("worship_reminder",),
+                    "sunnah_fasting_reminders": ("worship_reminder",),
+                    "prayer_reminders": ("worship_reminder",),
+                    "duha_tahajjud_reminders": ("worship_reminder",),
+                    "khaf_thursday_reminders": ("worship_reminder",),
+                    "khaf_friday_reminders": ("worship_reminder",),
+                    "baqarah_reminders": ("worship_reminder",),
+                    "reminder_days": ("reminder",),
+                }.get(field)
+                if field == "timezone":
+                    kinds = ("daily_hijri", "islamic_new_day", "reminder", "worship_reminder")
+                if kinds:
+                    placeholders = ",".join("?" for _ in kinds)
+                    self.conn.execute(
+                        f"UPDATE deliveries SET status='cancelled',updated_at=? WHERE chat_id=? "
+                        f"AND status IN ('scheduled','failed') AND scheduled_at>? AND kind IN ({placeholders})",
+                        (self.now(), chat_id, self.now(), *kinds))
+            self._schedule_revision += 1
 
     def user(self, chat_id):
         with self.lock:
@@ -612,18 +659,85 @@ class Database:
             return cursor.rowcount == 1
 
     def schedule_deliveries(self, deliveries):
+        """Insert future occurrences in one transaction, without reviving sent rows.
+
+        A row is ``(kind, event_key, chat_id, scheduled_at, recipient, payload)``.
+        The five-field form remains supported for older callers.
+        """
+        now = self.now()
+        rows = [tuple(item) + ("",) if len(tuple(item)) == 5 else tuple(item)
+                for item in deliveries]
+        if not rows:
+            return 0
         with self.lock, self.conn:
             self.conn.executemany(
                 """INSERT INTO deliveries
-                (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient)
-                VALUES(?,?,?,?,'scheduled',0,?)
+                (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient,payload,created_at,updated_at)
+                VALUES(?,?,?,?,'scheduled',0,?,?,?,?)
                 ON CONFLICT(kind,event_key,chat_id) DO UPDATE SET
                     scheduled_at=excluded.scheduled_at,
                     recipient=excluded.recipient,
+                    payload=excluded.payload,
+                    updated_at=excluded.updated_at,
                     status='scheduled'
-                WHERE deliveries.status='skipped'""",
-                deliveries,
+                WHERE deliveries.status IN ('cancelled','skipped')""",
+                [row + (now, now) for row in rows],
             )
+        return len(rows)
+
+    def claim_due_deliveries(self, now=None, batch_size=None, lease_seconds=None):
+        """Claim a bounded due batch.  SQLite serializes writers; PostgreSQL
+        overrides this with ``FOR UPDATE SKIP LOCKED`` for multi-worker use."""
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now_text = now.isoformat()
+        batch_size = max(1, int(batch_size or os.getenv("NOTIFICATION_BATCH_SIZE", "50")))
+        lease = now + timedelta(seconds=max(30, int(lease_seconds or os.getenv("NOTIFICATION_LEASE_SECONDS", "300"))))
+        max_attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
+        with self.lock, self.conn:
+            rows = self.conn.execute("""SELECT kind,event_key,chat_id,scheduled_at,recipient,payload,attempt_count
+                FROM deliveries WHERE scheduled_at<>'' AND scheduled_at<=?
+                AND ((status='scheduled') OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=?))
+                     OR (status='pending' AND lease_until<>'' AND lease_until<=?))
+                AND attempt_count<? ORDER BY scheduled_at,kind,event_key,chat_id LIMIT ?""",
+                (now_text, now_text, now_text, max_attempts, batch_size)).fetchall()
+            keys = [(row["kind"], row["event_key"], row["chat_id"]) for row in rows]
+            if keys:
+                self.conn.executemany("""UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
+                    attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
+                    WHERE kind=? AND event_key=? AND chat_id=?""",
+                    [(now_text, lease.isoformat(), now_text) + key for key in keys])
+            return [dict(row) for row in rows]
+
+    def complete_deliveries(self, outcomes, now=None):
+        """Persist a dispatch batch in two bulk statements."""
+        if not outcomes:
+            return
+        now_text = (now or datetime.now(timezone.utc)).isoformat()
+        sent = [item for item in outcomes if item[3]]
+        failed = [item for item in outcomes if not item[3]]
+        with self.lock, self.conn:
+            if sent:
+                self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,
+                    lease_until='',error_code=NULL,updated_at=? WHERE kind=? AND event_key=? AND chat_id=?""",
+                    [(now_text, now_text, now_text, *item[:3]) for item in sent])
+            if failed:
+                self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',
+                    next_attempt_at=?,error_code=?,updated_at=? WHERE kind=? AND event_key=? AND chat_id=?""",
+                    [(now_text, (item[5].isoformat() if len(item) > 5 and hasattr(item[5], "isoformat") else (item[5] if len(item) > 5 else now_text)),
+                      item[4] or 'TELEGRAM_ERROR', now_text, *item[:3]) for item in failed])
+
+    def cancel_future_deliveries(self, chat_id, kinds=None, now=None):
+        now_text = (now or datetime.now(timezone.utc)).isoformat()
+        kinds = tuple(kinds or ())
+        query = "UPDATE deliveries SET status='cancelled',updated_at=? WHERE chat_id=? AND status IN ('scheduled','failed') AND scheduled_at>?"
+        params = [now_text, chat_id, now_text]
+        if kinds:
+            query += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+            params.extend(kinds)
+        with self.lock, self.conn:
+            return self.conn.execute(query, params).rowcount
 
     def claim_delivery(self, kind, event, chat_id, scheduled_at=None, recipient=""):
         now = datetime.now(timezone.utc)
@@ -722,6 +836,23 @@ class Database:
         with self.lock:
             return self.conn.execute("SELECT * FROM users").fetchall()
 
+    def claim_scheduler_lock(self, name, holder, expires_at, now=None):
+        """Atomically take a short-lived cross-process job lease."""
+        now = now or self.now()
+        with self.lock, self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO scheduler_locks(name,holder,expires_at) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET holder=excluded.holder,
+                    expires_at=excluded.expires_at
+                WHERE scheduler_locks.expires_at<=?""",
+                (name, holder, expires_at, now))
+            return cursor.rowcount == 1
+
+    def release_scheduler_lock(self, name, holder):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM scheduler_locks WHERE name=? AND holder=?", (name, holder))
+
     def claim_update(self, update_id):
         with self.lock:
             try:
@@ -738,7 +869,7 @@ class Database:
             return True
 
 
-def create_database():
+def create_database(*, migrate=True):
     provider = os.getenv("DATABASE_PROVIDER", "local").strip().lower()
     app_env = os.getenv("APP_ENV", "development").strip().lower()
     if provider == "cloudsync":
@@ -746,7 +877,7 @@ def create_database():
         return CloudSyncDatabase()
     if provider in {"postgres", "postgresql"}:
         from postgres_database import PostgresDatabase
-        return PostgresDatabase(os.getenv("DATABASE_URL", "").strip())
+        return PostgresDatabase(os.getenv("DATABASE_URL", "").strip(), migrate=migrate)
     if provider != "local":
         raise RuntimeError("Unsupported DATABASE_PROVIDER")
     if app_env == "production":

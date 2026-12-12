@@ -24,7 +24,7 @@ class CloudSyncConfigurationError(RuntimeError):
 SYNC_TABLES = (
     "state", "users", "posts", "declarations", "deliveries",
     "processed_updates", "activity", "calendar_audit",
-    "calendar_initializations", "workflow_events",
+    "calendar_initializations", "workflow_events", "scheduler_locks",
 )
 
 

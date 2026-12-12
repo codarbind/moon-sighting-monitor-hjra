@@ -5,7 +5,7 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     healthCheckPath: /health
-    envVars:
+    envVars: &moon_env
       - key: APP_ENV
         value: production
       - key: DATABASE_PROVIDER
@@ -24,3 +24,39 @@ services:
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
+  - type: cron
+    name: moon-notifications
+    runtime: python
+    schedule: "* * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --job notifications
+    envVars: *moon_env
+  - type: cron
+    name: moon-schedule-projection
+    runtime: python
+    schedule: "5 * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --job schedule
+    envVars: *moon_env
+  - type: cron
+    name: moon-month-end
+    runtime: python
+    schedule: "*/5 * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --job month-end
+    envVars: *moon_env
+  - type: cron
+    name: moon-calendar-init
+    runtime: python
+    schedule: "*/15 * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --job calendar
+    envVars: *moon_env
+  - type: cron
+    name: moon-declarations
+    runtime: python
+    # Render cron expressions are UTC; Africa/Lagos is UTC+1 year-round.
+    schedule: "*/15 17-22 * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --job declarations
+    envVars: *moon_env

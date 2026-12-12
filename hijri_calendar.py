@@ -8,6 +8,13 @@ ISLAMIC_DAY_NOTIFICATION_TIME=time(18,45)
 
 class HijriCalendar:
  def __init__(self,db):self.db=db
+ def _invalidate_future_occurrences(self):
+  # Anchor changes can alter White Days and both Hijri date notifications.
+  # Sent deliveries remain immutable; the schedule job recreates valid rows.
+  if hasattr(self.db,"cancel_future_deliveries"):
+   for user in self.db.all_users():
+    self.db.cancel_future_deliveries(user["chat_id"],("reminder","daily_hijri","islamic_new_day"))
+  self.db.set_state("notification_schedule_dirty","1")
  def set_anchor(self,month,start_date,source="admin"):
   month=self.find_month(month)
   date.fromisoformat(start_date);get_next_month(month)
@@ -16,6 +23,7 @@ class HijriCalendar:
   self.db.set_state("hijri_source",source)
   self.db.set_state("calendar_status","confirmed")
   self.db.set_state("last_confirmed_at",datetime.now(LAGOS).isoformat())
+  self._invalidate_future_occurrences()
  def find_month(self,name):
   wanted=normalize(str(name))
   for month in MONTHS:
@@ -94,6 +102,7 @@ class HijriCalendar:
   self.db.set_state("calendar_source",source)
   self.db.set_state("last_confirmed_by",str(administrator_id or ""))
   self.db.set_state("last_correction_reason",reason)
+  self._invalidate_future_occurrences()
   new_pair=f"1 {month} {year} AH / {gregorian}"
   if hasattr(self.db,"add_calendar_audit"):
    self.db.add_calendar_audit(administrator_id,previous_pair,new_pair,reason,source,None)

@@ -7,10 +7,9 @@ import logging
 import os
 import signal
 import threading
-import time
-from datetime import datetime
 from pathlib import Path
 
+from scheduler import JOB_NAMES, run_all, run_job
 from service import MonitorService
 from storage import create_database
 from web import ApplicationServer, make_handler
@@ -44,29 +43,12 @@ def validate_config(args):
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
 
 
-def run_scheduler(service, stop_event):
-    while not stop_event.wait(max(5, int(os.getenv("SCHEDULER_TICK_SECONDS", "30")))):
-        try:
-            service.process_month_end()
-            service.reminders()
-            service.worship_reminders()
-            service.daily_broadcasts()
-            service.run_calendar_initialization()
-            now = datetime.now()
-            if now.hour >= int(os.getenv("MONITOR_START_HOUR", "22")) or service.db.get_state("monitoring") == "1":
-                service.check_declarations()
-        except Exception as exc:
-            logging.exception("Scheduler tick failed")
-            try:
-                service.db.log("ERROR", f"Scheduler tick failed: {exc}")
-            except Exception:
-                logging.exception("Unable to persist scheduler error")
-
-
 def main() -> int:
     load_simple_env(BASE_DIR / ".env")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--job", choices=JOB_NAMES,
+                        help="run one lease-protected scheduled job and exit")
     parser.add_argument(
         "--check-now", action="store_true",
         help="request an RSS check (only runs on Hijri day 29)")
@@ -80,9 +62,12 @@ def main() -> int:
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     validate_config(args)
-    db = create_database()
-    service = MonitorService(db=db)
-    if service.telegram.token:
+    # Cron jobs assume migrations were applied by the web deployment.  This
+    # avoids repeating PostgreSQL CREATE/ALTER/INDEX work every minute.
+    db = create_database(migrate=not bool(args.job))
+    service = MonitorService(
+        db=db, recover_calendar=not bool(args.job) or args.job == "calendar")
+    if service.telegram.token and not args.job:
         service.telegram.set_my_commands([
             ("date", "Today's Hijri and Gregorian date"),
             ("hijri", "Today's Islamic date"),
@@ -126,13 +111,22 @@ def main() -> int:
         return 0
     if args.check_now:
         service.check_declarations(force=True)
+    if args.job:
+        try:
+            run_job(service, args.job)
+        except Exception as exc:
+            logging.exception("Scheduled job %s failed", args.job)
+            try:
+                service.db.log("ERROR", f"Scheduled job {args.job} failed: {exc}")
+            except Exception:
+                pass
+            return 1
+        return 0
     if args.once:
-        service.tick(scheduler_only=True)
+        run_all(service)
         return 0
 
     stop_event = threading.Event()
-    scheduler = threading.Thread(target=run_scheduler, args=(service, stop_event), daemon=True)
-    scheduler.start()
 
     webhook_url = os.getenv("TELEGRAM_WEBHOOK_URL")
     webhook_secret = os.getenv("TELEGRAM_WEBHOOK_SECRET")
