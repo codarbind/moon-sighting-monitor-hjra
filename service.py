@@ -93,7 +93,7 @@ class MonitorService:
         """Persist the bounded notification horizon; never called by dispatch.
 
         This is deliberately the only path that reads users/preferences for
-        recurring notifications.  The minute cron consumes these rows only.
+        recurring notifications. The dispatcher consumes these rows only.
         """
         started_at = datetime.now(timezone.utc)
         started = time.monotonic()

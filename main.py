@@ -9,7 +9,7 @@ import signal
 import threading
 from pathlib import Path
 
-from scheduler import JOB_NAMES, run_all, run_job
+from scheduler import JOB_NAMES, run_all, run_background_scheduler, run_job
 from service import MonitorService
 from storage import create_database
 from web import ApplicationServer, make_handler
@@ -173,11 +173,26 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
+    scheduler_setting = os.getenv("RUN_SCHEDULER_IN_WEB")
+    if scheduler_setting is None:
+        run_scheduler_in_web = os.getenv("APP_ENV", "development").lower() != "production"
+    else:
+        run_scheduler_in_web = scheduler_setting.strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+    scheduler_thread = None
+    if run_scheduler_in_web:
+        scheduler_thread = threading.Thread(
+            target=run_background_scheduler, args=(service, stop_event),
+            name="notification-scheduler", daemon=True)
+        scheduler_thread.start()
     logging.info("Moon monitor web service started on port %d", port)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
         stop_event.set()
+        if scheduler_thread:
+            scheduler_thread.join(timeout=5)
         server.server_close()
     return 0
 

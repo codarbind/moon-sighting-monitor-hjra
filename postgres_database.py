@@ -444,6 +444,11 @@ class PostgresDatabase(Database):
         batch_size = max(1, int(batch_size or os.getenv("NOTIFICATION_BATCH_SIZE", "50")))
         lease = now + timedelta(seconds=max(30, int(lease_seconds or os.getenv("NOTIFICATION_LEASE_SECONDS", "300"))))
         attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
+        grace_seconds = max(0, int(os.getenv(
+            "NOTIFICATION_DELIVERY_GRACE_SECONDS",
+            os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900"),
+        )))
+        oldest_allowed = (now - timedelta(seconds=grace_seconds)).isoformat()
         started = time.monotonic()
         logger.info("notification.persistence.claim.started backend=postgres now_utc=%s batch_size=%d max_attempts=%d",
                     now_text, batch_size, attempts)
@@ -455,6 +460,7 @@ class PostgresDatabase(Database):
                 rows = self.conn.execute("""WITH due AS (
                     SELECT kind,event_key,chat_id FROM deliveries
                     WHERE scheduled_at<>'' AND scheduled_at<=%s
+                      AND scheduled_at>=%s
                       AND (status='scheduled' OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=%s))
                         OR (status='pending' AND lease_until<>'' AND lease_until<=%s))
                       AND attempt_count<%s
@@ -465,7 +471,7 @@ class PostgresDatabase(Database):
                       attempted_at=%s,lease_until=%s,error_code=NULL,updated_at=%s
                     FROM due WHERE (d.kind,d.event_key,d.chat_id)=(due.kind,due.event_key,due.chat_id)
                     RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count,d.lease_until""",
-                    (now_text, now_text, now_text, attempts, batch_size, now_text,
+                    (now_text, oldest_allowed, now_text, now_text, attempts, batch_size, now_text,
                      lease.isoformat(), now_text)).fetchall()
                 claimed = [dict(row) for row in rows]
         except Exception:

@@ -727,7 +727,8 @@ class Database:
                     existing.update({
                         (row["kind"], row["event_key"], row["chat_id"]): row
                         for row in self.conn.execute(
-                            "SELECT kind,event_key,chat_id,status FROM deliveries WHERE " + clauses,
+                            "SELECT kind,event_key,chat_id,status,scheduled_at,recipient,payload "
+                            "FROM deliveries WHERE " + clauses,
                             [value for row in chunk for value in row[:3]]).fetchall()
                     })
                 for row in rows:
@@ -735,6 +736,10 @@ class Database:
                     if prior is None:
                         summary["inserted"] += 1
                     elif prior["status"] in ("cancelled", "skipped"):
+                        summary["updated"] += 1
+                    elif prior["status"] == "scheduled" and (
+                            prior["scheduled_at"], prior["recipient"], prior["payload"]
+                    ) != (row[3], row[4], row[5]):
                         summary["updated"] += 1
                     else:
                         summary["unchanged"] += 1
@@ -748,7 +753,11 @@ class Database:
                         payload=excluded.payload,
                         updated_at=excluded.updated_at,
                         status='scheduled'
-                    WHERE deliveries.status IN ('cancelled','skipped')""",
+                    WHERE deliveries.status IN ('cancelled','skipped')
+                       OR (deliveries.status='scheduled' AND (
+                           deliveries.scheduled_at<>excluded.scheduled_at
+                           OR deliveries.recipient<>excluded.recipient
+                           OR deliveries.payload<>excluded.payload))""",
                     [row + (now, now) for row in rows],
                 )
         except Exception:
@@ -761,6 +770,46 @@ class Database:
                     round((time.monotonic() - started) * 1000))
         return len(rows)
 
+    def next_due_delivery_at(self, now=None):
+        """Return the next claimable delivery or retry time without claiming it."""
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        grace_seconds = max(0, int(os.getenv(
+            "NOTIFICATION_DELIVERY_GRACE_SECONDS",
+            os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900"),
+        )))
+        oldest_allowed = (now - timedelta(seconds=grace_seconds)).isoformat()
+        max_attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
+        try:
+            with self.lock, self.conn:
+                row = self.conn.execute("""SELECT CASE
+                    WHEN status='failed' AND next_attempt_at<>'' AND next_attempt_at>scheduled_at
+                        THEN next_attempt_at
+                    WHEN status='pending' AND lease_until<>'' AND lease_until>scheduled_at
+                        THEN lease_until
+                    ELSE scheduled_at END AS dispatch_at
+                    FROM deliveries
+                    WHERE scheduled_at<>'' AND scheduled_at>=? AND attempt_count<?
+                      AND (status IN ('scheduled','failed')
+                           OR (status='pending' AND lease_until<>''))
+                    ORDER BY dispatch_at,scheduled_at
+                    LIMIT 1""", (oldest_allowed, max_attempts)).fetchone()
+        except Exception:
+            logger.exception("notification.persistence.next_due.failed now_utc=%s",
+                             now.isoformat())
+            raise
+        if not row or not row["dispatch_at"]:
+            return None
+        try:
+            dispatch_at = datetime.fromisoformat(row["dispatch_at"])
+        except (TypeError, ValueError):
+            logger.exception(
+                "notification.persistence.next_due.invalid_timestamp value=%r",
+                row["dispatch_at"])
+            raise
+        return dispatch_at if dispatch_at.tzinfo else dispatch_at.replace(tzinfo=timezone.utc)
+
     def claim_due_deliveries(self, now=None, batch_size=None, lease_seconds=None):
         """Claim a bounded due batch.  SQLite serializes writers; PostgreSQL
         overrides this with ``FOR UPDATE SKIP LOCKED`` for multi-worker use."""
@@ -771,6 +820,11 @@ class Database:
         batch_size = max(1, int(batch_size or os.getenv("NOTIFICATION_BATCH_SIZE", "50")))
         lease = now + timedelta(seconds=max(30, int(lease_seconds or os.getenv("NOTIFICATION_LEASE_SECONDS", "300"))))
         max_attempts = max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "5")))
+        grace_seconds = max(0, int(os.getenv(
+            "NOTIFICATION_DELIVERY_GRACE_SECONDS",
+            os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900"),
+        )))
+        oldest_allowed = (now - timedelta(seconds=grace_seconds)).isoformat()
         started = time.monotonic()
         logger.info("notification.persistence.claim.started now_utc=%s batch_size=%d max_attempts=%d",
                     now_text, batch_size, max_attempts)
@@ -778,10 +832,11 @@ class Database:
             with self.lock, self.conn:
                 rows = self.conn.execute("""SELECT kind,event_key,chat_id,scheduled_at,recipient,payload,attempt_count
                 FROM deliveries WHERE scheduled_at<>'' AND scheduled_at<=?
+                AND scheduled_at>=?
                 AND ((status='scheduled') OR (status='failed' AND (next_attempt_at='' OR next_attempt_at<=?))
                      OR (status='pending' AND lease_until<>'' AND lease_until<=?))
                 AND attempt_count<? ORDER BY scheduled_at,kind,event_key,chat_id LIMIT ?""",
-                    (now_text, now_text, now_text, max_attempts, batch_size)).fetchall()
+                    (now_text, oldest_allowed, now_text, now_text, max_attempts, batch_size)).fetchall()
                 keys = [(row["kind"], row["event_key"], row["chat_id"]) for row in rows]
                 if keys:
                     self.conn.executemany("""UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,

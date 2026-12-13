@@ -7,6 +7,7 @@ from service import MonitorService
 from storage import Database
 import main
 from postgres_database import PostgresDatabase, _PostgresConnection
+from scheduler import run_background_scheduler
 
 
 class NotificationQueueTests(unittest.TestCase):
@@ -39,6 +40,69 @@ class NotificationQueueTests(unittest.TestCase):
         self.db.complete_deliveries([("queued", "lease", 7, False, "TELEGRAM_ERROR",
                                      datetime.now(timezone.utc) + timedelta(hours=1))])
         self.assertEqual([], self.db.claim_due_deliveries())
+
+    def test_claim_does_not_reclaim_stale_notifications(self):
+        now = datetime.now(timezone.utc)
+        self._schedule("recent", now - timedelta(minutes=5))
+        self._schedule("stale", now - timedelta(hours=2))
+        claimed = self.db.claim_due_deliveries(now=now)
+        self.assertEqual(["recent"], [row["event_key"] for row in claimed])
+
+    def test_next_due_lookup_finds_earliest_delivery_without_claiming(self):
+        now = datetime.now(timezone.utc)
+        soon = now + timedelta(minutes=5)
+        later = now + timedelta(minutes=10)
+        self._schedule("later", later)
+        self._schedule("soon", soon)
+
+        self.assertEqual(soon, self.db.next_due_delivery_at(now=now))
+        row = self.db.conn.execute(
+            "SELECT status,attempt_count FROM deliveries WHERE event_key='soon'"
+        ).fetchone()
+        self.assertEqual(("scheduled", 0), (row["status"], row["attempt_count"]))
+
+    def test_next_due_lookup_accounts_for_retry_backoff(self):
+        now = datetime.now(timezone.utc)
+        retry_at = now + timedelta(minutes=2)
+        self._schedule("retry", now - timedelta(minutes=5))
+        self._schedule("scheduled", now + timedelta(minutes=5))
+        self.db.conn.execute(
+            "UPDATE deliveries SET status='failed',next_attempt_at=? WHERE event_key='retry'",
+            (retry_at.isoformat(),))
+
+        self.assertEqual(retry_at, self.db.next_due_delivery_at(now=now))
+
+    def test_schedule_reconciliation_updates_changed_scheduled_rows_not_sent_rows(self):
+        now = datetime.now(timezone.utc)
+        original_time = now + timedelta(hours=1)
+        changed_time = now + timedelta(hours=2)
+        self._schedule("reschedule", original_time)
+        self.db.schedule_deliveries([
+            ("queued", "reschedule", 7, changed_time.isoformat(), "New recipient",
+             '{"text":"updated"}')])
+
+        row = self.db.conn.execute(
+            "SELECT scheduled_at,status,recipient,payload FROM deliveries "
+            "WHERE event_key='reschedule'").fetchone()
+        self.assertEqual(
+            (changed_time.isoformat(), "scheduled", "New recipient", '{"text":"updated"}'),
+            tuple(row))
+
+        sent_time = now - timedelta(minutes=1)
+        self._schedule("sent", sent_time)
+        claimed = self.db.claim_due_deliveries()
+        sent = next(row for row in claimed if row["event_key"] == "sent")
+        self.db.complete_deliveries([
+            (sent["kind"], sent["event_key"], sent["chat_id"], True, None,
+             None, sent["lease_until"])])
+        self.db.schedule_deliveries([
+            ("queued", "sent", 7, changed_time.isoformat(), "Chat 7", '{"text":"new"}')])
+        sent_row = self.db.conn.execute(
+            "SELECT scheduled_at,status,payload FROM deliveries WHERE event_key='sent'"
+        ).fetchone()
+        self.assertEqual(
+            (sent_time.isoformat(), "sent", '{"text":"hello"}'),
+            tuple(sent_row))
 
     def test_dispatcher_only_claims_queue_and_never_reads_subscribers(self):
         self._schedule("dispatch")
@@ -106,6 +170,32 @@ class NotificationQueueTests(unittest.TestCase):
         finally:
             main._startup_precomputed = original
 
+    def test_in_process_scheduler_sleeps_until_the_next_delivery(self):
+        class FakeService:
+            def __init__(self):
+                self.db = self
+                self.dispatches = []
+                self.lookup_results = iter([
+                    datetime.now(timezone.utc) - timedelta(seconds=1),
+                    None,
+                ])
+            def next_due_delivery_at(self):
+                return next(self.lookup_results)
+            def dispatch_due_notifications(self, now):
+                self.dispatches.append(now)
+
+        class StopAfterWait:
+            stopped = False
+            def is_set(self):
+                return self.stopped
+            def wait(self, timeout):
+                self.stopped = True
+
+        service = FakeService()
+        run_background_scheduler(service, StopAfterWait())
+        self.assertEqual(1, len(service.dispatches))
+        self.assertIsNotNone(service.dispatches[0].tzinfo)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -145,6 +235,6 @@ class PostgresClaimTests(unittest.TestCase):
         query, params = raw.executed[0]
         self.assertIn("LIMIT %s\n                    FOR UPDATE SKIP LOCKED", query)
         self.assertNotIn("?", query)
-        self.assertEqual(8, len(params))
+        self.assertEqual(9, len(params))
         self.assertEqual(1, raw.commits)
         self.assertEqual("pg", claimed[0]["event_key"])

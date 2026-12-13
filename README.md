@@ -10,7 +10,7 @@ An always-running, standard-library Python service that checks the configured of
 
    `py main.py --set-anchor Shaban 2026-02-17`
 
-4. Start the web process: `py main.py`. Install the scheduled one-shot jobs described below. For a recovery run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
+4. Start the web process: `py main.py`. In local development, `RUN_SCHEDULER_IN_WEB=true` runs periodic jobs in the same process. For a recovery run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
 
 ## Automatic calendar initialization
 
@@ -92,15 +92,29 @@ sudo systemctl enable --now moon-monitor
 sudo systemctl status moon-monitor
 ```
 
-Use `journalctl -u moon-monitor -f` for logs and restart with `sudo systemctl restart moon-monitor`. The web service exposes `/health` and `/telegram/webhook`; it does not run jobs in-process.
+Use `journalctl -u moon-monitor -f` for logs and restart with `sudo systemctl restart moon-monitor`. The web service exposes `/health` and `/telegram/webhook`. Set `RUN_SCHEDULER_IN_WEB=true` to run scheduled jobs in-process; otherwise, configure the external jobs below.
 
-### Scheduled jobs (required in production)
+### Scheduled jobs
 
-The scheduler is intentionally external to the web workers. Apply a deployment once with
-`python main.py` first (it runs the PostgreSQL schema migration), then configure these
-commands in one scheduler service. All commands take a database-backed lease, so an
-overlap, duplicate cron delivery, or a lease left by a crash cannot run the same job twice.
-Delivery rows remain the final idempotency guard.
+The notification times are dynamic: the schedule job stores per-user occurrences in the
+database, and the notification job checks that queue against the current UTC time. Cron
+expressions stay fixed; the command they start reads the current queue and preferences.
+
+For Render Free, `render.yaml` enables `RUN_SCHEDULER_IN_WEB=true` on the web service. Its
+background thread queries the next delivery time, sleeps until that delivery, and refreshes
+the upcoming queue every 30 minutes by default (`NOTIFICATION_QUEUE_REFRESH_SECONDS`). It
+refreshes the queue immediately after the hourly schedule projection and runs the other
+maintenance jobs at their existing intervals. This avoids separate Render Cron
+services, which are billed separately (Render currently lists a $1/month minimum per
+[cron job](https://render.com/docs/cronjobs)). A Free web service sleeps after 15 minutes without inbound traffic, so use an external
+health poll at an interval shorter than that if you need the process to remain awake. If it
+sleeps or restarts, due notifications can only be delivered within the configured grace
+period after the service wakes.
+
+For a local Windows development run, set `RUN_SCHEDULER_IN_WEB=true` in `.env`. For a
+Linux/VPS or paid deployment with an external cron, leave it unset or false and run these
+commands on the host. All jobs use database-backed leases and delivery rows to prevent
+overlapping runs from sending duplicates.
 
 On Linux cron, use the project virtualenv/Python path and set `CRON_TZ=Africa/Lagos`:
 
@@ -117,10 +131,8 @@ CRON_TZ=Africa/Lagos
 existing grace/recovery window. It does not poll RSS or rebuild the dashboard. The declaration
 job is bounded by its existing day-29, retry-count, and retry-time checks. Missed invocations
 recover on the next run within each job's existing grace/retry policy; no catch-up loop sends
-stale notifications. For Render, create equivalent Cron Jobs from the five commands in
-`render.yaml`, copy the database/Telegram/RSS environment variables to each (its declaration
-schedule is expressed in UTC as 17:00-22:59 for Africa/Lagos), and leave the
-web service as the sole webhook endpoint.
+stale notifications. For Render Free, use the single web service in `render.yaml`; do not
+create the separate paid Cron services.
 
 ### CloudSync
 
@@ -196,10 +208,10 @@ Production uses webhooks rather than `getUpdates` polling.
 
 ### Render
 
-Deploy the web service plus the five Cron Jobs in `render.yaml`; copy its secret environment
-variables to the jobs. Web workers can now scale independently because they never start a
-scheduler. Scheduled jobs use database leases and delivery keys to prevent overlap and duplicate
-Telegram notifications.
+Deploy the single web service in `render.yaml`. The in-process scheduler is enabled for its
+free-tier setup; continue polling `/health` often enough to keep the service awake. If you have
+already created Render Cron services from an older blueprint, remove them to avoid charges.
+Scheduled jobs use database leases and delivery keys to prevent duplicate Telegram notifications.
 
 ### State-read cache
 
