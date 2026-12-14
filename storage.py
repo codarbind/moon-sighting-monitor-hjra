@@ -284,7 +284,10 @@ class Database:
                     "reminder_days": ("reminder",),
                 }.get(field)
                 if field == "timezone":
-                    kinds = ("daily_hijri", "islamic_new_day", "reminder", "worship_reminder")
+                    kinds = (
+                        "worship_reminder", "islamic_new_day",
+                        "daily_hijri", "reminder",
+                    )
                 if kinds:
                     placeholders = ",".join("?" for _ in kinds)
                     status_detail = (
@@ -763,6 +766,17 @@ class Database:
         logger.info("notification.persistence.cancel_hijri.%s affected_rows=%d duration_ms=%d",
                     "empty" if not affected else "succeeded", affected, round((time.monotonic() - started) * 1000))
         return affected
+
+    def cancel_delivery(self, kind, event, chat_id, status_detail, now=None):
+        now_text = (now or datetime.now(timezone.utc)).isoformat()
+        with self.lock, self.conn:
+            return self.conn.execute(
+                """UPDATE deliveries SET status='cancelled',
+                status_detail=?,updated_at=?
+                WHERE status IN ('scheduled','failed')
+                  AND kind=? AND event_key=? AND chat_id=?""",
+                (status_detail, now_text, kind, event, chat_id),
+            ).rowcount
 
     def claim_delivery(
         self, kind, event, chat_id, scheduled_at=None, recipient="", payload=None,

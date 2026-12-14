@@ -1,12 +1,16 @@
 import os
+import tempfile
 import unittest
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from service import MonitorService
 from postgres_test_support import new_test_database
-from worship_reminders import REMINDERS, message, scheduled_reminders
+from worship_reminders import (
+    load_reminders, message, reminder_by_id, scheduled_reminders,
+)
 
 
 LAGOS = ZoneInfo("Africa/Lagos")
@@ -63,10 +67,72 @@ class MonthEndTests(unittest.TestCase):
 
 
 class WorshipReminderConfigTests(unittest.TestCase):
+    def test_timezone_groups_schedule_the_same_reminder_at_local_times(self):
+        config = (
+            "reminders:\n"
+            "  - id: zuhr\n"
+            "    name: Zuhr\n"
+            "    category: prayer\n"
+            "    preference: prayer_reminders\n"
+            "    schedules:\n"
+            "      - time: '12:10'\n"
+            "        timezones: [Africa/Lagos]\n"
+            "      - time: '11:40'\n"
+            "        timezones: [Europe/London]\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reminders.yaml"
+            path.write_text(config, encoding="utf-8")
+            with patch.dict(os.environ, {"WORSHIP_REMINDER_CONFIG": str(path)}):
+                reminders = load_reminders()
+                lagos = list(scheduled_reminders(
+                    datetime(2026, 1, 15).date(),
+                    ZoneInfo("Africa/Lagos"), reminders))
+                london = list(scheduled_reminders(
+                    datetime(2026, 1, 15).date(),
+                    ZoneInfo("Europe/London"), reminders))
+                self.assertEqual("2026-01-15T12:10:00+01:00",
+                                 lagos[0][2].isoformat())
+                self.assertEqual("2026-01-15T11:40:00+00:00",
+                                 london[0][2].isoformat())
+                self.assertEqual(
+                    datetime.fromisoformat("2026-01-15T11:10:00+00:00"),
+                    lagos[0][2].astimezone(ZoneInfo("UTC")))
+                path.write_text(config.replace("12:10", "12:20"),
+                                encoding="utf-8")
+                reloaded = list(scheduled_reminders(
+                    datetime(2026, 1, 15).date(),
+                    ZoneInfo("Africa/Lagos"), load_reminders()))
+                self.assertEqual("12:20", reloaded[0][2].strftime("%H:%M"))
+
+    def test_dst_gap_is_skipped_and_repeated_time_is_sent_once(self):
+        config = (
+            "reminders:\n"
+            "  - id: dawn\n"
+            "    name: Dawn\n"
+            "    schedules:\n"
+            "      - time: '01:30'\n"
+            "        timezones: [Europe/London]\n"
+            "        weekdays: [6]\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reminders.yaml"
+            path.write_text(config, encoding="utf-8")
+            with patch.dict(os.environ, {"WORSHIP_REMINDER_CONFIG": str(path)}):
+                reminders = load_reminders()
+                spring = list(scheduled_reminders(
+                    datetime(2026, 3, 29).date(),
+                    ZoneInfo("Europe/London"), reminders))
+                autumn = list(scheduled_reminders(
+                    datetime(2026, 10, 25).date(),
+                    ZoneInfo("Europe/London"), reminders))
+        self.assertEqual([], spring)
+        self.assertEqual(1, len(autumn))
+        self.assertEqual("2026-10-25T01:30:00+01:00",
+                         autumn[0][2].isoformat())
+
     def test_empty_reminder_message_override_uses_default_text(self):
-        default = next(
-            text for reminder_id, _, _, _, text in REMINDERS
-            if reminder_id == "duha_early")
+        default = reminder_by_id("duha_early").text
         with patch.dict(os.environ, {"WORSHIP_REMINDER_DUHA_EARLY_MESSAGE": ""}):
             self.assertEqual(default, message("duha_early", default))
 

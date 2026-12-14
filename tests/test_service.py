@@ -4,6 +4,7 @@ import base64
 import json
 import io
 import threading
+import tempfile
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
@@ -21,6 +22,7 @@ from worship_reminders import due_reminders
 from scheduler import run_all, run_job
 from unittest.mock import Mock, patch
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
 class Tests(unittest.TestCase):
  def setUp(self): self.db=new_test_database()
@@ -189,7 +191,7 @@ class Tests(unittest.TestCase):
   service=MonitorService(db=self.db)
   service.calendar.set_anchor("Shaban","2026-12-06")
   self.db.upsert_user(10,20)
-  self.db.set_user(10,"timezone","America/New_York")
+  self.db.set_user(10,"timezone","Africa/Lagos")
   timezone=ZoneInfo("America/New_York")
   with patch("service.datetime") as mocked_datetime:
    mocked_datetime.now.return_value=datetime(2026,12,6,18,29,tzinfo=timezone)
@@ -385,6 +387,7 @@ class Tests(unittest.TestCase):
   service.calendar.set_anchor("Shaban","2026-12-06")
   self.db.upsert_user(10,20)
   self.db.set_user(10,"worship_reminders",0)
+  self.db.set_user(10,"timezone","Africa/Lagos")
   before=datetime(2026,12,6,17,44,tzinfo=ZoneInfo("UTC"))
   due=datetime(2026,12,6,17,45,tzinfo=ZoneInfo("UTC"))
   with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
@@ -397,6 +400,12 @@ class Tests(unittest.TestCase):
   self.assertIn("Monday, 07 December 2026",send.call_args.args[1])
   self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
    "quran_read")
+  delivery=self.db.conn.execute(
+   "SELECT event_key,scheduled_at FROM deliveries WHERE kind='islamic_new_day'"
+  ).fetchone()
+  self.assertEqual(
+   "islamic_new_day:2026-12-06:Africa/Lagos:1845",delivery["event_key"])
+  self.assertEqual("2026-12-06T17:45:00+00:00",delivery["scheduled_at"])
 
  def test_quran_button_is_added_to_all_reminder_delivery_kinds(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
@@ -425,31 +434,120 @@ class Tests(unittest.TestCase):
   send.assert_not_called()
   command.assert_not_called()
 
- def test_worship_reminders_use_user_timezone_and_retry_failures(self):
+ def test_worship_reminders_use_configured_timezone_and_retry_failures(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   service=MonitorService(db=self.db)
   self.db.upsert_user(11,21)
   self.db.set_user(11,"worship_reminders",1)
   self.db.set_user(11,"prayer_reminders",1)
-  self.db.set_user(11,"timezone","America/New_York")
-  # 13:01 in New York (EST) is 18:01 UTC on this date.
-  now=datetime(2026,12,7,18,1,tzinfo=ZoneInfo("UTC"))
+  self.db.set_user(11,"timezone","Africa/Lagos")
+  # 13:01 in Lagos is 12:01 UTC.
+  now=datetime(2026,12,7,12,1,tzinfo=ZoneInfo("UTC"))
   with patch.object(service.telegram,"send",side_effect=[RuntimeError("network"),{"ok":True}]) as send:
    service.worship_reminders(now)
    service.worship_reminders(now)
   self.assertEqual(send.call_count,2)
-  self.assertTrue(self.db.claim_delivery("worship_reminder","zuhr:2026-12-07:America/New_York",11) is False)
+  self.assertFalse(self.db.claim_delivery(
+   "worship_reminder","zuhr:2026-12-07:Africa/Lagos:1300",11))
 
- def test_daily_notification_dashboard_tracks_schedule_dispatch_and_timezone(self):
-  with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos","TELEGRAM_BOT_TOKEN":"test"}):
+ def test_reconciled_reminders_use_timezone_groups_and_cancel_removed_occurrences(self):
+  service=MonitorService(db=self.db)
+  service.calendar.set_anchor("Shaban","2026-12-06")
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"timezone","Europe/London")
+  self.db.set_user(10,"worship_reminders",1)
+  self.db.set_user(10,"prayer_reminders",1)
+  self.db.set_user(10,"daily_hijri",1)
+  self.db.set_user(10,"fasting_reminders",1)
+  with tempfile.TemporaryDirectory() as directory:
+   config_path=Path(directory)/"reminders.yaml"
+   config_path.write_text(
+    "reminders:\n"
+    "  - id: subh\n"
+    "    name: Subh reminder\n"
+    "    category: prayer\n"
+    "    preference: prayer_reminders\n"
+    "    message: Subh reminder\n"
+    "    schedules:\n"
+    "      - time: '05:40'\n"
+    "        timezones: [Europe/London]\n"
+    "  - id: islamic_new_day\n"
+    "    name: New Islamic day\n"
+    "    category: daily_hijri\n"
+    "    preference: daily_hijri\n"
+    "    message: New Islamic day\n"
+    "    schedules:\n"
+    "      - time: '18:45'\n"
+    "        timezones: [Europe/London]\n",
+    encoding="utf-8")
+   self.db.schedule_deliveries([
+    ("worship_reminder","subh:2026-12-07:America/New_York:0540",10,
+     "2026-12-07T10:40:00+00:00","Chat 10",'{"text":"old schedule"}'),
+    ("islamic_new_day","islamic_new_day:2026-12-08:America/New_York:1845",10,
+     "2026-12-07T17:45:00+00:00","Chat 10",'{"text":"old schedule"}'),
+    ("daily_hijri","2026-12-07",10,
+     "2026-12-07T05:00:00+00:00","Chat 10",'{"text":"old schedule"}'),
+    ("reminder","Shaban:2026-12-06:13",10,
+     "2026-12-07T17:30:00+00:00","Chat 10",'{"text":"old schedule"}'),
+   ])
+   now=datetime(2026,12,7,2,0,tzinfo=ZoneInfo("UTC"))
+   with patch.dict(os.environ,{"WORSHIP_REMINDER_CONFIG":str(config_path)}):
+    service.reconcile_notification_schedule(now)
+   rows=self.db.conn.execute(
+    "SELECT kind,event_key,scheduled_at,status FROM deliveries WHERE chat_id=10"
+   ).fetchall()
+   subh=next(row for row in rows
+    if row["event_key"]=="subh:2026-12-07:Europe/London:0540")
+   self.assertEqual(
+    ("2026-12-07T05:40:00+00:00","scheduled"),
+    (subh["scheduled_at"],subh["status"]))
+   self.assertEqual("cancelled",next(
+    row["status"] for row in rows
+    if row["event_key"]=="subh:2026-12-07:America/New_York:0540"))
+   self.assertEqual("cancelled",next(
+    row["status"] for row in rows
+    if row["event_key"]=="islamic_new_day:2026-12-08:America/New_York:1845"))
+   self.assertEqual("cancelled",next(
+    row["status"] for row in rows
+    if row["event_key"]=="2026-12-07"))
+   self.assertEqual("cancelled",next(
+    row["status"] for row in rows
+    if row["event_key"]=="Shaban:2026-12-06:13"))
+
+ def test_daily_hijri_and_white_days_are_scheduled_in_recipient_timezone(self):
+  service=MonitorService(db=self.db)
+  service.calendar.set_anchor("Shaban","2026-12-06")
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"timezone","Europe/London")
+  self.db.set_user(10,"daily_hijri",1)
+  self.db.set_user(10,"fasting_reminders",1)
+  self.db.set_user(10,"reminder_days","13,14")
+  service.reconcile_notification_schedule(
+   datetime(2026,12,17,0,0,tzinfo=ZoneInfo("UTC")))
+  rows=self.db.conn.execute(
+   "SELECT kind,event_key,scheduled_at FROM deliveries WHERE chat_id=10"
+  ).fetchall()
+  daily=next(row for row in rows if row["kind"]=="daily_hijri"
+   and row["event_key"]=="2026-12-18:Europe/London")
+  white_day=next(row for row in rows if row["kind"]=="reminder"
+   and row["event_key"]=="Shaban:2026-12-06:13:Europe/London:2026-12-17")
+  self.assertEqual("2026-12-18T06:00:00+00:00",daily["scheduled_at"])
+  self.assertEqual("2026-12-17T18:30:00+00:00",white_day["scheduled_at"])
+  self.assertEqual("Europe/London",service._notification_timezone(
+   daily["kind"],daily["event_key"],ZoneInfo("Africa/Lagos")).key)
+  self.assertEqual("Europe/London",service._notification_timezone(
+   white_day["kind"],white_day["event_key"],ZoneInfo("Africa/Lagos")).key)
+
+ def test_daily_notification_dashboard_tracks_lagos_schedule_and_timezone(self):
+  with patch.dict(os.environ,{"TIMEZONE":"America/New_York","TELEGRAM_BOT_TOKEN":"test"}):
    service=MonitorService(db=self.db)
    service.calendar.set_anchor("Shaban","2026-12-06")
    self.db.upsert_user(10,20)
-   self.db.set_user(10,"timezone","America/New_York")
-   now=datetime(2026,12,7,6,0,tzinfo=ZoneInfo("UTC"))
+   self.db.set_user(10,"timezone","Africa/Lagos")
+   now=datetime(2026,12,7,3,0,tzinfo=ZoneInfo("UTC"))
    report=service.daily_notification_report(now)
    subh=next(row for row in report["upcoming"] if row["type"]=="Subh")
-   self.assertEqual(subh["scheduled_time"],"11:40:00")
+   self.assertEqual(subh["scheduled_time"],"05:40:00")
    subh_payload=json.loads(subh["payload"])
    self.assertIn("Subh (Fajr) reminder",subh_payload["text"])
    for delivery in report["upcoming"]:
@@ -460,12 +558,12 @@ class Tests(unittest.TestCase):
    self.assertEqual(report["timezone"],"Africa/Lagos")
    with patch.object(service.telegram,"send",return_value={"ok":True}):
     self.assertTrue(service._send_once(
-     "worship_reminder","subh:2026-12-07:America/New_York",10,"Subh",
-     scheduled_at=datetime(2026,12,7,10,40,tzinfo=ZoneInfo("UTC")).isoformat()))
+     "worship_reminder","subh:2026-12-07:Africa/Lagos:0540",10,"Subh",
+     scheduled_at=datetime(2026,12,7,4,40,tzinfo=ZoneInfo("UTC")).isoformat()))
    with patch.object(service.telegram,"send",side_effect=RuntimeError("network")):
     self.assertFalse(service._send_once(
-     "worship_reminder","zuhr:2026-12-07:America/New_York",10,"Zuhr",
-     scheduled_at=datetime(2026,12,7,18,0,tzinfo=ZoneInfo("UTC")).isoformat()))
+     "worship_reminder","zuhr:2026-12-07:Africa/Lagos:1300",10,"Zuhr",
+     scheduled_at=datetime(2026,12,7,12,0,tzinfo=ZoneInfo("UTC")).isoformat()))
    report=service.daily_notification_report(now)
    self.assertEqual(report["statistics"]["successfully_sent"],1)
    self.assertEqual(report["statistics"]["failed"],1)

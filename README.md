@@ -33,38 +33,73 @@ timezone; the Hijri date follows the existing Maghrib transition.
 
 ### Worship reminders
 
-Worship reminders use each user's IANA timezone (defaulting to
-`TIMEZONE`, or `Africa/Lagos`). Use `/worship_on` to enable all of them, or
-enable categories independently with `/fasting_on`, `/prayer_on`, and
-`/duha_tahajjud_on`; their matching `_off` commands disable them. Set the local
-timezone with `/timezone Africa/Lagos`.
+Recurring reminder times are evaluated in each recipient's saved IANA timezone,
+not the server's timezone. Users can set theirs with `/timezone Europe/London`;
+`TIMEZONE` is the fallback for users without a saved timezone. Scheduled
+instants are persisted in UTC, so changing the host timezone does not shift
+delivery. DST gaps are skipped (a wall-clock time that does not exist), and a
+repeated wall-clock time is sent once at its first occurrence.
 
-Prayer/Nawafil reminders are sent at 05:40 (Subh), 13:00 (Zuhr), 15:40 (Asr),
-18:30 (Maghrib), and 19:40 (Isha). Solatul Duha is reminded at 09:00 and 11:00.
-Surah Al-Mulk (Tabaraka) is reminded at 21:10 and Tahajjud preparation at 21:30.
-Sunnah fasting preparation is sent at 19:00 on Sunday and Wednesday for Monday
-and Thursday respectively. The Islamic date changes at the scheduled 18:30
-Maghrib time, and daily Hijri subscribers receive the new date at 18:45. Every
-reminder includes a Qur'an reading confirmation button. `WORSHIP_REMINDER_GRACE_SECONDS`
-defaults to 900, allowing a recent missed tick after restart without sending old
-notifications. Each delivery uses a durable per-user, local-date key, preventing duplicates.
-Message copy can be overridden with `WORSHIP_REMINDER_<ID>_MESSAGE` (for example
-`WORSHIP_REMINDER_SUBH_MESSAGE`); see `worship_reminders.py` for IDs and defaults.
-Surah Al-Kahf (Khaf) reminders run on Thursday at 19:30 and Friday at 17:20 in
-each user's configured timezone. These are local clock times, as selected for
-this deployment; the project does not currently calculate prayer times. The
-Maghrib boundary follows the existing fixed 18:30 local schedule, not an
-astronomical prayer-time calculation.
-Duha and Khaf reminders include an "I've done it" button. Completions are stored
-per Telegram user, reminder, and local date.
+Administrators manage reminder definitions in [`reminders.yaml`](reminders.yaml)
+without changing Python code. Set `WORSHIP_REMINDER_CONFIG` to a mounted YAML
+file path if the deployment needs a persistent external config. Each reminder
+has an ID, name, category/preference, message, and one or more local time groups.
+For example:
+
+```yaml
+reminders:
+  - id: zuhr
+    name: Zuhr reminder
+    category: prayer
+    preference: prayer_reminders
+    message: "A reminder before Zuhr."
+    schedules:
+      - time: "12:10"
+        timezones: [Africa/Lagos]
+      - time: "11:40"
+        timezones: [Europe/London]
+```
+
+Add a schedule group for every supported timezone; a user's saved timezone
+must match a configured IANA name to receive that reminder. The default file
+only defines the existing `Africa/Lagos` schedules. The application does not
+calculate astronomical prayer times, so administrators must choose each
+timezone's reminder time (for example, a few minutes before that location's
+prayer time). The YAML is reloaded during schedule reconciliation, which runs
+hourly by default; edits are reflected on its next run. Schedules support
+optional `weekdays` (`0` is Monday through `6` Sunday) and `every_n_days` with
+an `interval_anchor`. Delivery keys include reminder ID, local date, timezone,
+and scheduled time to prevent duplicates while allowing multiple daily
+occurrences.
+
+The default Lagos times are Subh 05:40, Zuhr 13:00, Asr 15:40, Maghrib 18:30,
+Isha 19:40, Duha 09:00 and 11:00, Tabaraka 21:10, Tahajjud preparation 21:30,
+and Baqarah 20:15 every three days. Sunnah fasting reminders run at 19:00 on
+Sunday and Wednesday; Surah Al-Kahf reminders run at 19:30 Thursday and 17:20
+Friday. These times are examples for the configured timezone, not calculated
+prayer times.
+
+The new-Islamic-day reminder is managed in the same YAML file and uses the
+recipient's configured timezone. The separate daily Hijri date broadcast also
+runs at the recipient's local `DAILY_HIJRI_HOUR` (default 06:00). White Days
+reminders are evaluated against the recipient's local Hijri date and sent at
+the configured Maghrib clock time (currently 18:30). These calendar-based
+notifications retain their existing content and preferences. Use `/worship_on`
+to enable all worship reminders, or enable categories independently with
+`/fasting_on`, `/prayer_on`, and `/duha_tahajjud_on`; matching `_off` commands
+disable them. Duha and Khaf reminders include an "I've done it" button.
+`WORSHIP_REMINDER_GRACE_SECONDS` defaults to 900, allowing a recent missed tick
+after restart without sending old notifications. Message copy can be overridden
+with `WORSHIP_REMINDER_<ID>_MESSAGE` (for example
+`WORSHIP_REMINDER_SUBH_MESSAGE`).
 
 ### Admin notification dashboard
 
 Set `ADMIN_DASHBOARD_TOKEN` to a long, unique secret, then open
 `https://<your-service-host>/admin/reminders` and authenticate with username
 `admin` and that token as the password. The dashboard refreshes every 15 seconds
-and uses `TIMEZONE` for its daily boundary; worship reminder times remain in each
-recipient's configured timezone. Scheduled, in-progress, sent, failed, skipped,
+and uses Africa/Lagos for its daily report boundary; each delivery time is
+displayed with that recipient's timezone. Scheduled, in-progress, sent, failed, skipped,
 and cancelled states are read from the durable delivery ledger used for
 idempotency and retries, with attempt timing and status details. Failed
 deliveries show the latest captured error and retry time; skipped and cancelled
@@ -133,8 +168,11 @@ CRON_TZ=Africa/Lagos
 */15 18-23 * * * cd /opt/moon-sighting-monitor && /usr/bin/python3 main.py --job declarations
 ```
 
-`notifications` runs once per minute to support users in different IANA timezones and the
-existing grace/recovery window. It does not poll RSS or rebuild the dashboard. The declaration
+`notifications` runs once per minute to support the existing grace/recovery
+window. Reminder wall-clock times use the recipient's configured timezone;
+scheduled instants are converted to UTC before dispatch, so the server and cron
+timezone do not change delivery times. `CRON_TZ` only controls when cron invokes
+the jobs. It does not poll RSS or rebuild the dashboard. The declaration
 job is bounded by its existing day-29, retry-count, and retry-time checks. Missed invocations
 recover on the next run within each job's existing grace/retry policy; no catch-up loop sends
 stale notifications. For Render Free, use the single web service in `render.yaml`; do not

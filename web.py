@@ -91,6 +91,9 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       span.textContent = value === "pending" ? "In progress" : value;
       return span;
     }
+    function localTime(value, zone) {
+      return value ? value + " " + zone : value;
+    }
     function payloadCell(value) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");
@@ -121,12 +124,12 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
           .filter(Boolean).join(": ");
         addRow(body, [
           item.type,
-          item.scheduled_time,
-          item.last_activity_time,
+          localTime(item.scheduled_time, item.timezone),
+          localTime(item.last_activity_time, item.timezone),
           item.recipient,
           statusCell(item.status),
           item.attempts,
-          item.next_attempt_time,
+          localTime(item.next_attempt_time, item.timezone),
           details,
           payloadCell(item.payload)
         ]);

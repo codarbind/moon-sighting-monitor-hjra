@@ -239,6 +239,26 @@ class NotificationQueueTests(unittest.TestCase):
             self.assertEqual(1, service.dispatch_due_notifications())
         send.assert_called_once()
 
+    def test_timezone_change_cancels_scheduled_reminders_for_old_zone(self):
+        self.db.upsert_user(7, 7)
+        now = datetime.now(timezone.utc)
+        kinds = ("worship_reminder", "islamic_new_day", "daily_hijri", "reminder")
+        deliveries = [
+            (kind, f"{kind}:Europe/London", 7,
+             (now + timedelta(hours=1)).isoformat(), "Chat 7",
+             '{"text":"timezone reminder"}')
+            for kind in kinds
+        ]
+        self.db.schedule_deliveries(deliveries)
+        self.db.set_user(7, "timezone", "America/New_York")
+        rows = self.db.conn.execute(
+            "SELECT kind,status,status_detail FROM deliveries WHERE chat_id=7"
+        ).fetchall()
+        self.assertEqual(set(kinds), {row["kind"] for row in rows})
+        for row in rows:
+            self.assertEqual("cancelled", row["status"])
+            self.assertIn("timezone changed", row["status_detail"])
+
     def test_stale_worker_completion_cannot_overwrite_reclaimed_lease(self):
         self._schedule("stale")
         first = self.db.claim_due_deliveries()[0]

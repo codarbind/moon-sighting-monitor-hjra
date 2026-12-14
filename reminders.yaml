@@ -1,0 +1,182 @@
+reminders:
+  - id: subh
+    name: Subh
+    category: prayer
+    preference: prayer_reminders
+    message: |
+      Subh (Fajr) reminder
+
+      Before the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized; any additional voluntary prayer is optional nawafil. May Allah fill your morning with light and barakah.
+    schedules:
+      - time: "05:40"
+        timezones: [Africa/Lagos]
+
+  - id: duha_early
+    name: Solatul Duha (early)
+    category: special
+    preference: duha_tahajjud_reminders
+    confirmable: true
+    message: |
+      Solatul Duha reminder
+
+      A gentle reminder to observe Solatul Duha if you are able. May Allah accept your voluntary worship.
+    schedules:
+      - time: "09:00"
+        timezones: [Africa/Lagos]
+
+  - id: duha_late
+    name: Solatul Duha (late)
+    category: special
+    preference: duha_tahajjud_reminders
+    confirmable: true
+    message: |
+      Solatul Duha reminder
+
+      If you missed the earlier reminder, there is still time for Solatul Duha. May Allah make it easy for you.
+    schedules:
+      - time: "11:00"
+        timezones: [Africa/Lagos]
+
+  - id: zuhr
+    name: Zuhr
+    category: prayer
+    preference: prayer_reminders
+    message: |
+      Zuhr reminder
+
+      Before the fard, 4 rak'ahs Sunnah mu'akkadah are emphasized; 2 rak'ahs after are Sunnah mu'akkadah. Extra prayer is optional nawafil. May Allah grant us presence of heart in our salah.
+    schedules:
+      - time: "13:15"
+        timezones: [Africa/Lagos]
+
+  - id: asr
+    name: Asr
+    category: prayer
+    preference: prayer_reminders
+    message: |
+      Asr reminder
+
+      4 rak'ahs before Asr are a recommended, non-emphasized Sunnah; there is no regular Sunnah after it. Any nawafil remain optional. May Allah help us guard our prayers.
+    schedules:
+      - time: "15:40"
+        timezones: [Africa/Lagos]
+
+  - id: tabaraka
+    name: Surah Al-Mulk (Tabaraka)
+    category: special
+    preference: duha_tahajjud_reminders
+    cutoff_after: tahajjud_plan
+    message: |
+      Surah Al-Mulk (Tabaraka) reminder
+
+      Take a few moments tonight to read Surah Al-Mulk. May Allah make the Qur'an a light and protection for you.
+    schedules:
+      - time: "21:10"
+        timezones: [Africa/Lagos]
+
+  - id: tahajjud_plan
+    name: Tahajjud
+    category: special
+    preference: duha_tahajjud_reminders
+    message: |
+      Tahajjud reminder
+
+      Prepare for Tahajjud tonight with the intention to rise and observe this blessed prayer. May Allah make it easy for you.
+    schedules:
+      - time: "21:30"
+        timezones: [Africa/Lagos]
+
+  - id: maghrib
+    name: Maghrib
+    category: prayer
+    preference: prayer_reminders
+    message: |
+      Maghrib reminder
+
+      After the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized. Brief voluntary prayer before the fard is optional and must not delay it. May Allah accept your salah.
+    schedules:
+      - time: "18:30"
+        timezones: [Africa/Lagos]
+
+  - id: islamic_new_day
+    name: New Islamic day
+    category: daily_hijri
+    preference: daily_hijri
+    message: The new Islamic day has begun after Maghrib.
+    schedules:
+      - time: "18:45"
+        timezones: [Africa/Lagos]
+
+  - id: isha
+    name: Isha
+    category: prayer
+    preference: prayer_reminders
+    message: |
+      Isha reminder
+
+      2 rak'ahs Sunnah mu'akkadah after the fard are emphasized; any further voluntary prayer is optional nawafil. End the day with remembrance, gratitude, and hope in Allah's mercy.
+    schedules:
+      - time: "19:40"
+        timezones: [Africa/Lagos]
+
+  - id: baqarah
+    name: Suratul Baqarah
+    category: baqarah
+    preference: baqarah_reminders
+    every_n_days: 3
+    interval_anchor: "0001-01-03"
+    message: |
+      Suratul Baqarah reminder
+
+      Set aside time to read Suratul Baqarah today. May Allah fill your home with the Qur'an's blessing. https://quran.com/2
+    schedules:
+      - time: "20:15"
+        timezones: [Africa/Lagos]
+
+  - id: monday_fast
+    name: Monday fasting
+    category: fasting
+    preference: sunnah_fasting_reminders
+    message: |
+      Sunnah fasting reminder
+
+      Tomorrow is Monday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you.
+    schedules:
+      - time: "19:00"
+        timezones: [Africa/Lagos]
+        weekdays: [6]
+
+  - id: thursday_fast
+    name: Thursday fasting
+    category: fasting
+    preference: sunnah_fasting_reminders
+    message: |
+      Sunnah fasting reminder
+
+      Tomorrow is Thursday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you.
+    schedules:
+      - time: "19:00"
+        timezones: [Africa/Lagos]
+        weekdays: [2]
+
+  - id: khaf_thursday
+    name: Surah Al-Kahf (Thursday)
+    category: khaf_thursday
+    preference: khaf_thursday_reminders
+    confirmable: true
+    message: A gentle reminder to read Surah Al-Kahf (Khaf) in preparation for Friday.
+    schedules:
+      - time: "19:30"
+        timezones: [Africa/Lagos]
+        weekdays: [3]
+
+  - id: khaf_friday
+    name: Surah Al-Kahf (Friday)
+    category: khaf_friday
+    preference: khaf_friday_reminders
+    confirmable: true
+    message: A gentle reminder to read Surah Al-Kahf (Khaf) today.
+    schedules:
+      - time: "17:20"
+        timezones: [Africa/Lagos]
+        weekdays: [4]

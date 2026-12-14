@@ -1,49 +1,214 @@
-"""Configurable schedules and copy for optional worship reminders."""
+"""Loadable, timezone-aware schedules for worship reminders."""
 from __future__ import annotations
 
+import logging
 import os
-from datetime import datetime, time
-from hijri_calendar import ISLAMIC_DAY_NOTIFICATION_TIME, MAGHRIB_TIME
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+
+LOG = logging.getLogger(__name__)
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("reminders.yaml")
+
+PREFERENCE_BY_CATEGORY = {
+    "prayer": "prayer_reminders",
+    "special": "duha_tahajjud_reminders",
+    "fasting": "sunnah_fasting_reminders",
+    "khaf_thursday": "khaf_thursday_reminders",
+    "khaf_friday": "khaf_friday_reminders",
+    "baqarah": "baqarah_reminders",
+    "daily_hijri": "daily_hijri",
+}
+VALID_PREFERENCES = set(PREFERENCE_BY_CATEGORY.values())
 
 
-# weekday uses Python's convention: Monday=0, Sunday=6.
-REMINDERS = (
-    ("subh", "prayer", time(5, 40), None,
-     "Subh (Fajr) reminder\n\nBefore the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized; any additional voluntary prayer is optional nawafil. May Allah fill your morning with light and barakah."),
-    ("duha_early", "special", time(9, 0), None,
-     "Solatul Duha reminder\n\nA gentle reminder to observe Solatul Duha if you are able. May Allah accept your voluntary worship."),
-    ("duha_late", "special", time(11, 0), None,
-     "Solatul Duha reminder\n\nIf you missed the earlier reminder, there is still time for Solatul Duha. May Allah make it easy for you."),
-    ("zuhr", "prayer", time(13, 0), None,
-     "Zuhr reminder\n\nBefore the fard, 4 rak'ahs Sunnah mu'akkadah are emphasized; 2 rak'ahs after are Sunnah mu'akkadah. Extra prayer is optional nawafil. May Allah grant us presence of heart in our salah."),
-    ("asr", "prayer", time(15, 40), None,
-     "Asr reminder\n\n4 rak'ahs before Asr are a recommended, non-emphasized Sunnah; there is no regular Sunnah after it. Any nawafil remain optional. May Allah help us guard our prayers."),
-    ("tabaraka", "special", time(21, 10), None,
-     "Surah Al-Mulk (Tabaraka) reminder\n\nTake a few moments tonight to read Surah Al-Mulk. May Allah make the Qur'an a light and protection for you."),
-    ("tahajjud_plan", "special", time(21, 30), None,
-     "Tahajjud reminder\n\nPrepare for Tahajjud tonight with the intention to rise and observe this blessed prayer. May Allah make it easy for you."),
-    ("maghrib", "prayer", MAGHRIB_TIME, None,
-     "Maghrib reminder\n\nAfter the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized. Brief voluntary prayer before the fard is optional and must not delay it. May Allah accept your salah."),
-    ("islamic_new_day", "daily_hijri", ISLAMIC_DAY_NOTIFICATION_TIME, None,
-     "The new Islamic day has begun after Maghrib."),
-    ("isha", "prayer", time(19, 40), None,
-     "Isha reminder\n\n2 rak'ahs Sunnah mu'akkadah after the fard are emphasized; any further voluntary prayer is optional nawafil. End the day with remembrance, gratitude, and hope in Allah's mercy."),
-    ("baqarah", "baqarah", time(20, 15), None,
-     "Suratul Baqarah reminder\n\nSet aside time to read Suratul Baqarah today. May Allah fill your home with the Qur'an's blessing. https://quran.com/2"),
-    ("monday_fast", "fasting", time(19, 0), 6,
-     "Sunnah fasting reminder\n\nTomorrow is Monday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you."),
-    ("thursday_fast", "fasting", time(19, 0), 2,
-     "Sunnah fasting reminder\n\nTomorrow is Thursday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you."),
-    ("khaf_thursday", "khaf_thursday", time(19, 30), 3,
-     "A gentle reminder to read Surah Al-Kahf (Khaf) in preparation for Friday."),
-    ("khaf_friday", "khaf_friday", time(17, 20), 4,
-     "A gentle reminder to read Surah Al-Kahf (Khaf) today."),
-)
-REMINDER_CUTOFFS = {"tabaraka": "tahajjud_plan"}
+@dataclass(frozen=True)
+class ReminderSchedule:
+    at: time
+    timezones: Tuple[str, ...]
+    weekdays: Optional[Tuple[int, ...]] = None
+
+
+@dataclass(frozen=True)
+class Reminder:
+    id: str
+    name: str
+    category: str
+    text: str
+    schedules: Tuple[ReminderSchedule, ...]
+    preference: Optional[str]
+    confirmable: bool = False
+    every_n_days: Optional[int] = None
+    interval_anchor: Optional[date] = None
+    cutoff_after: Optional[str] = None
+
+
+@lru_cache(maxsize=8)
+def _parse_config(path: str, content: bytes) -> Tuple[Reminder, ...]:
+    try:
+        document = yaml.safe_load(content)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid reminder YAML in {path}: {exc}") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("reminders"), list):
+        raise ValueError(f"{path} must contain a top-level 'reminders' list")
+
+    reminders = []
+    seen_ids = set()
+    for index, value in enumerate(document["reminders"]):
+        where = f"{path}: reminders[{index}]"
+        if not isinstance(value, dict):
+            raise ValueError(f"{where} must be a mapping")
+        name = value.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}.name must be a non-empty string")
+        reminder_id = value.get("id")
+        if reminder_id is None:
+            reminder_id = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        if not isinstance(reminder_id, str) or not re.fullmatch(
+                r"[a-z0-9][a-z0-9_-]*", reminder_id):
+            raise ValueError(f"{where}.id must contain lowercase letters, digits, '_' or '-'")
+        if reminder_id in seen_ids:
+            raise ValueError(f"{where}.id duplicates reminder '{reminder_id}'")
+        seen_ids.add(reminder_id)
+
+        category = value.get("category", "special")
+        if not isinstance(category, str) or not category.strip():
+            raise ValueError(f"{where}.category must be a non-empty string")
+        text = value.get("message", name)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"{where}.message must be a non-empty string")
+        preference = value.get("preference", PREFERENCE_BY_CATEGORY.get(category))
+        if (preference is not None
+                and (not isinstance(preference, str)
+                     or preference not in VALID_PREFERENCES)):
+            raise ValueError(
+                f"{where}.preference must be one of {sorted(VALID_PREFERENCES)}")
+
+        raw_schedules = value.get("schedules")
+        if not isinstance(raw_schedules, list):
+            raise ValueError(f"{where}.schedules must be a list")
+        schedules = []
+        seen_occurrences = {}
+        for schedule_index, raw_schedule in enumerate(raw_schedules):
+            schedule_where = f"{where}.schedules[{schedule_index}]"
+            if not isinstance(raw_schedule, dict):
+                raise ValueError(f"{schedule_where} must be a mapping")
+            raw_time = raw_schedule.get("time")
+            if not isinstance(raw_time, str) or not re.fullmatch(
+                    r"(?:[01]\d|2[0-3]):[0-5]\d", raw_time):
+                raise ValueError(f"{schedule_where}.time must use HH:MM 24-hour format")
+            at = time.fromisoformat(raw_time)
+
+            raw_timezones = raw_schedule.get("timezones")
+            if not isinstance(raw_timezones, list) or not raw_timezones:
+                raise ValueError(f"{schedule_where}.timezones must be a non-empty list")
+            if any(not isinstance(zone, str) or not zone.strip()
+                   for zone in raw_timezones):
+                raise ValueError(f"{schedule_where}.timezones must contain IANA names")
+            if len(set(raw_timezones)) != len(raw_timezones):
+                raise ValueError(f"{schedule_where}.timezones contains duplicates")
+            for zone_name in raw_timezones:
+                try:
+                    ZoneInfo(zone_name)
+                except (ZoneInfoNotFoundError, ValueError) as exc:
+                    raise ValueError(
+                        f"{schedule_where} has unknown IANA timezone {zone_name!r}") from exc
+
+            raw_weekdays = raw_schedule.get("weekdays")
+            weekdays = None
+            if raw_weekdays is not None:
+                if (not isinstance(raw_weekdays, list)
+                        or any(type(day) is not int or day < 0 or day > 6
+                               for day in raw_weekdays)
+                        or not raw_weekdays):
+                    raise ValueError(
+                        f"{schedule_where}.weekdays must be integers from 0 to 6")
+                weekdays = tuple(sorted(set(raw_weekdays)))
+            for zone_name in raw_timezones:
+                occurrence = (at, zone_name)
+                previous_days = seen_occurrences.setdefault(occurrence, [])
+                if any(
+                        weekdays is None or previous is None
+                        or set(weekdays).intersection(previous)
+                        for previous in previous_days):
+                    raise ValueError(
+                        f"{schedule_where} overlaps a time/timezone occurrence")
+                previous_days.append(weekdays)
+            schedules.append(ReminderSchedule(
+                at=at, timezones=tuple(raw_timezones), weekdays=weekdays))
+
+        interval = value.get("every_n_days")
+        anchor = value.get("interval_anchor")
+        if interval is not None:
+            if type(interval) is not int or interval < 1:
+                raise ValueError(f"{where}.every_n_days must be a positive integer")
+            if anchor is None:
+                anchor = "0001-01-01"
+            if not isinstance(anchor, date):
+                try:
+                    anchor = date.fromisoformat(anchor)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"{where}.interval_anchor must be an ISO date") from exc
+            elif isinstance(anchor, datetime):
+                anchor = anchor.date()
+        elif anchor is not None:
+            raise ValueError(f"{where}.interval_anchor requires every_n_days")
+
+        cutoff_after = value.get("cutoff_after")
+        if cutoff_after is not None and not isinstance(cutoff_after, str):
+            raise ValueError(f"{where}.cutoff_after must be a reminder id")
+        confirmable = value.get("confirmable", False)
+        if type(confirmable) is not bool:
+            raise ValueError(f"{where}.confirmable must be true or false")
+        reminders.append(Reminder(
+            id=reminder_id,
+            name=name.strip(),
+            category=category.strip(),
+            text=text,
+            schedules=tuple(schedules),
+            preference=preference,
+            confirmable=confirmable,
+            every_n_days=interval,
+            interval_anchor=anchor,
+            cutoff_after=cutoff_after,
+        ))
+
+    by_id = {reminder.id: reminder for reminder in reminders}
+    for reminder in reminders:
+        if reminder.cutoff_after and reminder.cutoff_after not in by_id:
+            raise ValueError(
+                f"Reminder {reminder.id!r} has unknown cutoff_after "
+                f"{reminder.cutoff_after!r}")
+    return tuple(reminders)
+
+
+def load_reminders() -> Tuple[Reminder, ...]:
+    """Read the administrator-managed configuration, reloading when it changes."""
+    configured_path = Path(os.getenv("WORSHIP_REMINDER_CONFIG", str(DEFAULT_CONFIG_PATH)))
+    if not configured_path.is_absolute():
+        configured_path = DEFAULT_CONFIG_PATH.parent / configured_path
+    path = configured_path.resolve()
+    return _parse_config(str(path), path.read_bytes())
+
+
+def reminder_by_id(reminder_id: str, reminders=None) -> Optional[Reminder]:
+    reminders = load_reminders() if reminders is None else reminders
+    return next(
+        (reminder for reminder in reminders
+         if reminder.id == reminder_id),
+        None,
+    )
 
 
 def message(reminder_id: str, default: str) -> str:
-    """Allow deployment-specific wording without changing application code."""
+    """Allow deployment-specific wording without changing the schedule file."""
     key = "WORSHIP_REMINDER_" + reminder_id.upper() + "_MESSAGE"
     configured = os.getenv(key)
     if configured is None or not configured.strip():
@@ -51,30 +216,68 @@ def message(reminder_id: str, default: str) -> str:
     return configured.replace("\\n", "\n")
 
 
-def scheduled_reminders(local_date, timezone_info=None):
-    """Yield the recurring reminder occurrences configured for a local date."""
-    for reminder_id, category, at, weekday, default_message in REMINDERS:
-        if weekday is not None and local_date.weekday() != weekday:
-            continue
-        if reminder_id == "baqarah" and local_date.toordinal() % 3:
-            continue
-        scheduled = datetime.combine(local_date, at)
-        if timezone_info is not None:
-            scheduled = scheduled.replace(tzinfo=timezone_info)
-        yield reminder_id, category, scheduled, message(reminder_id, default_message)
+def _valid_local_occurrence(local_date: date, at: time, zone_name: str):
+    zone = ZoneInfo(zone_name)
+    wall_time = datetime.combine(local_date, at)
+    scheduled = wall_time.replace(tzinfo=zone, fold=0)
+    round_trip = scheduled.astimezone(timezone.utc).astimezone(zone)
+    if round_trip.replace(tzinfo=None) != wall_time:
+        LOG.warning(
+            "Skipping reminder occurrence at nonexistent local time %s %s",
+            wall_time.isoformat(), zone_name)
+        return None
+    return scheduled
 
 
-def due_reminders(local_now: datetime, grace_seconds: int):
-    """Yield reminders whose local scheduled time is within the delivery grace period."""
-    for reminder_id, category, scheduled, text in scheduled_reminders(
-            local_now.date(), local_now.tzinfo):
-        cutoff_id = REMINDER_CUTOFFS.get(reminder_id)
-        if cutoff_id:
-            cutoff_time = next(
-                scheduled_time for candidate_id, _, scheduled_time, _, _ in REMINDERS
-                if candidate_id == cutoff_id)
-            if local_now.time().replace(tzinfo=None) >= cutoff_time:
+def _matches_date(reminder: Reminder, local_date: date) -> bool:
+    if reminder.every_n_days is not None:
+        elapsed_days = (local_date - reminder.interval_anchor).days
+        if elapsed_days < 0 or elapsed_days % reminder.every_n_days:
+            return False
+    return True
+
+
+def scheduled_reminders(local_date, timezone_info, reminders=None):
+    """Yield matching reminder occurrences for one date and recipient timezone."""
+    zone_name = getattr(timezone_info, "key", None)
+    if not zone_name:
+        raise ValueError("A named IANA timezone is required to schedule reminders")
+    reminders = load_reminders() if reminders is None else reminders
+    for reminder in reminders:
+        if not _matches_date(reminder, local_date):
+            continue
+        for schedule in reminder.schedules:
+            if zone_name not in schedule.timezones:
                 continue
-        elapsed = (local_now - scheduled).total_seconds()
+            if schedule.weekdays is not None and local_date.weekday() not in schedule.weekdays:
+                continue
+            scheduled = _valid_local_occurrence(local_date, schedule.at, zone_name)
+            if scheduled is not None:
+                yield (
+                    reminder.id,
+                    reminder.category,
+                    scheduled,
+                    message(reminder.id, reminder.text),
+                )
+
+
+def due_reminders(local_now: datetime, grace_seconds: int, reminders=None):
+    """Yield occurrences due within grace, measured on the UTC timeline."""
+    reminders = tuple(load_reminders() if reminders is None else reminders)
+    occurrences = list(scheduled_reminders(
+        local_now.date(), local_now.tzinfo, reminders))
+    by_id = {reminder.id: reminder for reminder in reminders}
+    utc_now = local_now.astimezone(timezone.utc)
+    for reminder_id, category, scheduled, text in occurrences:
+        reminder = by_id[reminder_id]
+        if reminder.cutoff_after:
+            cutoff_times = [
+                target_time.astimezone(timezone.utc)
+                for target_id, _, target_time, _ in occurrences
+                if target_id == reminder.cutoff_after
+            ]
+            if cutoff_times and utc_now >= min(cutoff_times):
+                continue
+        elapsed = (utc_now - scheduled.astimezone(timezone.utc)).total_seconds()
         if 0 <= elapsed <= grace_seconds:
-            yield reminder_id, category, text
+            yield reminder_id, category, scheduled, text
