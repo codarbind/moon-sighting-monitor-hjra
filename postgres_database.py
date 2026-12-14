@@ -16,7 +16,7 @@ class PostgreSQLConfigurationError(RuntimeError):
 
 
 class _PostgresConnection:
-    """Keep Database's SQLite-style transaction usage while using psycopg.
+    """Keep the shared persistence API's transaction usage while using psycopg.
 
     Connection retries are bounded. Once the retry budget is exhausted, the
     adapter stays unavailable until the process is restarted (or explicitly
@@ -199,7 +199,7 @@ class PostgresDatabase(Database):
 
         if not database_url:
             raise PostgreSQLConfigurationError(
-                "DATABASE_URL is required for DATABASE_PROVIDER=postgres"
+                "DATABASE_URL is required for PostgreSQL"
             )
 
         self._psycopg = psycopg
@@ -313,7 +313,7 @@ class PostgresDatabase(Database):
                     attempted_at TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'sent',
                     attempt_count INTEGER NOT NULL DEFAULT 1,
-                    error_code TEXT,
+                    error_code TEXT, status_detail TEXT NOT NULL DEFAULT '',
                     recipient TEXT NOT NULL DEFAULT '',
                     payload TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '',
                     next_attempt_at TEXT NOT NULL DEFAULT '',
@@ -402,6 +402,9 @@ class PostgresDatabase(Database):
                 "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS error_code TEXT")
             self.conn.execute(
                 "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
+                "status_detail TEXT NOT NULL DEFAULT ''")
+            self.conn.execute(
+                "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS "
                 "recipient TEXT NOT NULL DEFAULT ''")
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_deliveries_scheduled_at "
@@ -416,6 +419,7 @@ class PostgresDatabase(Database):
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_month_end_pending ON month_end_decisions(status,review_deadline)")
             self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(5,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(6,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(7,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("SET lock_timeout = '5s'")
 
 
@@ -468,7 +472,7 @@ class PostgresDatabase(Database):
                     LIMIT %s
                     FOR UPDATE SKIP LOCKED)
                     UPDATE deliveries AS d SET status='pending',attempt_count=d.attempt_count+1,
-                      attempted_at=%s,lease_until=%s,error_code=NULL,updated_at=%s
+                      attempted_at=%s,lease_until=%s,updated_at=%s
                     FROM due WHERE (d.kind,d.event_key,d.chat_id)=(due.kind,due.event_key,due.chat_id)
                     RETURNING d.kind,d.event_key,d.chat_id,d.scheduled_at,d.recipient,d.payload,d.attempt_count,d.lease_until""",
                     (now_text, oldest_allowed, now_text, now_text, attempts, batch_size, now_text,

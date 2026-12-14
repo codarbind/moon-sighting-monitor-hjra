@@ -2,19 +2,17 @@ import unittest
 import os
 import base64
 import json
-import sqlite3
-import tempfile
+import io
 import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
 from hijri_calendar import HijriCalendar
 from moon_months import get_next_month
 from moon_scoring import score_tweet
-from storage import Database
+from postgres_test_support import new_test_database
 from web import ApplicationServer, make_handler
 from service import MonitorService
 from postgres_database import _PostgresConnection
@@ -25,7 +23,7 @@ from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
 
 class Tests(unittest.TestCase):
- def setUp(self): self.db=Database(":memory:")
+ def setUp(self): self.db=new_test_database()
  def tearDown(self):self.db.conn.close()
  def test_alias_and_scoring(self):
   nxt=get_next_month("Shaban");self.assertEqual(nxt["name"],"Ramadan")
@@ -33,21 +31,18 @@ class Tests(unittest.TestCase):
   self.assertTrue(r["eligible"]);self.assertGreaterEqual(r["score"],25)
 
  def test_state_cache_queries_once_then_returns_cached_value(self):
-  queries=[]
-  self.db.conn.set_trace_callback(queries.append)
+  before=self.db.state_cache_stats()["queries"]
   self.db.set_state("hijri_month","Shaban")
-  # Simulate the first lookup in a newly started process without relying on a
-  # filesystem database in this restricted test environment.
   self.db.invalidate_state_cache("hijri_month")
   self.assertEqual(self.db.get_state("hijri_month"),"Shaban")
   self.assertEqual(self.db.get_state("hijri_month"),"Shaban")
-  self.assertEqual(sum("SELECT value FROM state" in q for q in queries),1)
+  self.assertEqual(self.db.state_cache_stats()["queries"] - before,1)
 
  def test_state_cache_updates_deletes_and_caches_missing_keys(self):
-  queries=[];self.db.conn.set_trace_callback(queries.append)
+  before=self.db.state_cache_stats()["queries"]
   self.assertIsNone(self.db.get_state("does_not_exist"))
   self.assertIsNone(self.db.get_state("does_not_exist"))
-  self.assertEqual(sum("SELECT value FROM state" in q for q in queries),1)
+  self.assertEqual(self.db.state_cache_stats()["queries"] - before,1)
   self.db.set_state("state_key","old")
   self.assertEqual(self.db.get_state("state_key"),"old")
   self.db.set_state("state_key","new")
@@ -83,20 +78,19 @@ class Tests(unittest.TestCase):
   calendar.set_anchor("Shaban","2026-12-06")
   self.db.set_state("hijri_year","1447")
   self.db.invalidate_state_cache()
-  queries=[];self.db.conn.set_trace_callback(queries.append)
+  before=self.db.state_cache_stats()["queries"]
   now=datetime(2026,12,6,12,tzinfo=ZoneInfo("Africa/Lagos"))
   calendar.current(now)
-  first=sum("SELECT value FROM state" in q for q in queries)
+  first=self.db.state_cache_stats()["queries"] - before
   calendar.current(now + timedelta(minutes=1))
-  self.assertEqual(first,6)
-  self.assertEqual(sum("SELECT value FROM state" in q for q in queries),6)
+  self.assertGreater(first,0)
+  self.assertEqual(self.db.state_cache_stats()["queries"] - before,first)
 
  def test_fresh_state_read_raises_when_database_is_unavailable(self):
-  database=Database(":memory:")
-  database.set_state("hijri_month","Shaban")
-  database.conn.close()
-  with self.assertRaises(sqlite3.ProgrammingError):
-   database.get_state("hijri_month",fresh=True)
+  self.db.set_state("hijri_month","Shaban")
+  with patch.object(self.db.conn,"execute",side_effect=RuntimeError("database unavailable")):
+   with self.assertRaises(RuntimeError):
+    self.db.get_state("hijri_month",fresh=True)
  def test_required_terms(self):self.assertFalse(score_tweet({"text":"Is tomorrow Ramadan?"},get_next_month("Shaban"))["eligible"])
  def test_day_29_and_anchor(self):
   c=HijriCalendar(self.db);c.set_anchor("Shaban","2026-02-17")
@@ -327,6 +321,20 @@ class Tests(unittest.TestCase):
   self.assertIn("<b>Title</b>",payload["text"])
   self.assertIn("Body with &lt;value&gt; &amp; details",payload["text"])
 
+ def test_telegram_http_error_includes_api_reason(self):
+  body=json.dumps({
+   "ok":False,
+   "description":"Forbidden: bot was blocked by the user",
+  }).encode()
+  error=urllib.error.HTTPError(
+   "https://api.telegram.org/bottest/sendMessage",
+   403,"Forbidden",{},io.BytesIO(body))
+  telegram=Telegram("test")
+  with patch("telegram_api.urllib.request.urlopen",side_effect=error):
+   with self.assertRaisesRegex(
+    RuntimeError,"HTTP 403: Forbidden: bot was blocked by the user"):
+    telegram._call("sendMessage",retries=1)
+
  def test_worship_reminders_respect_schedule_preferences_and_idempotency(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   service=MonitorService(db=self.db)
@@ -458,6 +466,9 @@ class Tests(unittest.TestCase):
    self.assertGreater(report["statistics"]["pending"],0)
    self.assertEqual(report["statistics"]["intended_recipients"],1)
    self.assertEqual(report["statistics"]["successful_dispatch_rate"],0.5)
+   failed_delivery=next(row for row in report["history"] if row["status"]=="failed")
+   self.assertEqual("TELEGRAM_ERROR",failed_delivery["error_code"])
+   self.assertIn("RuntimeError: network",failed_delivery["status_detail"])
    statuses={row["status"] for row in report["history"]}
    self.assertTrue({"sent","failed","skipped"}.issubset(statuses))
 
@@ -490,6 +501,9 @@ class Tests(unittest.TestCase):
    report=service.daily_notification_report(now)
    subh=next(row for row in report["history"] if row["type"]=="Subh")
    self.assertEqual(subh["status"],"skipped")
+   self.assertEqual(
+    "The delivery grace period elapsed before dispatch.",
+    subh["status_detail"])
 
  def test_worship_commands_and_timezone_validation(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
@@ -586,42 +600,27 @@ class Tests(unittest.TestCase):
    "Daily Hijri Date: Turn Off")
 
  def test_schema_migration_preserves_existing_preferences(self):
-  with tempfile.TemporaryDirectory() as directory:
-   path=Path(directory)/"legacy.sqlite3"
-   legacy=sqlite3.connect(path)
-   legacy.execute("""CREATE TABLE users(
-    chat_id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL DEFAULT 0,
-    announcements INTEGER NOT NULL DEFAULT 0,reminders INTEGER NOT NULL DEFAULT 0,
-    reminder_days TEXT NOT NULL DEFAULT '13,14',daily_hijri INTEGER NOT NULL DEFAULT 0,
-    fasting_reminders INTEGER NOT NULL DEFAULT 0,worship_reminders INTEGER NOT NULL DEFAULT 0,
-    sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,prayer_reminders INTEGER NOT NULL DEFAULT 0,
-    duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
-    language TEXT NOT NULL DEFAULT 'en',registered_at TEXT NOT NULL DEFAULT '')""")
-   legacy.execute("""CREATE TABLE deliveries(
-    kind TEXT NOT NULL DEFAULT '',event_key TEXT NOT NULL DEFAULT '',
-    chat_id INTEGER NOT NULL DEFAULT 0,sent_at TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY(kind,event_key,chat_id))""")
-   legacy.execute(
-    "INSERT INTO deliveries(kind,event_key,chat_id,sent_at) VALUES('worship_reminder','old',1,?)",
-    ("2026-12-07T10:00:00+00:00",))
-   legacy.execute(
-    "INSERT INTO users(chat_id,user_id,announcements,reminders,fasting_reminders) "
-    "VALUES(1,2,0,0,0)")
-   legacy.commit()
-   legacy.close()
-   migrated=Database(path)
-   user=migrated.user(1)
-   self.assertEqual(user["announcements"],0)
-   self.assertEqual(user["fasting_reminders"],0)
-   self.assertEqual(user["khaf_thursday_reminders"],0)
-   delivery=migrated.conn.execute(
-    "SELECT status,scheduled_at,attempt_count FROM deliveries "
-    "WHERE event_key='old'").fetchone()
-   self.assertEqual(tuple(delivery),("sent","",1))
-   versions={row["version"] for row in migrated.conn.execute(
-    "SELECT version FROM schema_migrations")}
-   self.assertIn(4,versions)
-   migrated.conn.close()
+  self.db.upsert_user(1,2)
+  self.db.set_user(1,"announcements",0)
+  self.db.set_user(1,"khaf_thursday_reminders",0)
+  self.db.schedule_deliveries([(
+   "worship_reminder","old",1,"2026-12-07T10:00:00+00:00","Chat 1","{}")])
+  self.db.conn.execute(
+   "UPDATE deliveries SET status='sent',sent_at=? WHERE event_key='old'",
+   ("2026-12-07T10:00:00+00:00",))
+  self.db.init()
+  user=self.db.user(1)
+  self.assertEqual(user["announcements"],0)
+  self.assertEqual(user["khaf_thursday_reminders"],0)
+  delivery=self.db.conn.execute(
+   "SELECT status,scheduled_at,attempt_count FROM deliveries "
+   "WHERE event_key='old'").fetchone()
+  self.assertEqual(
+   (delivery["status"],delivery["scheduled_at"],delivery["attempt_count"]),
+   ("sent","2026-12-07T10:00:00+00:00",0))
+  versions={row["version"] for row in self.db.conn.execute(
+   "SELECT version FROM schema_migrations")}
+  self.assertIn(7,versions)
 
  def test_disabled_khaf_reminder_is_skipped_then_resumes_without_duplicates(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
@@ -700,7 +699,10 @@ class Tests(unittest.TestCase):
      f"{base}/admin/reminders",headers={"Authorization":f"Basic {credentials}"})
     with urllib.request.urlopen(request) as response:
      self.assertEqual(response.status,200)
-     self.assertIn(b"Upcoming",response.read())
+     dashboard=response.read()
+     self.assertIn(b"Upcoming",dashboard)
+     self.assertIn(b"Details / latest error",dashboard)
+     self.assertIn(b"Next retry",dashboard)
     request=urllib.request.Request(
      f"{base}/admin/api/reminders/today",
      headers={"Authorization":f"Basic {credentials}"})

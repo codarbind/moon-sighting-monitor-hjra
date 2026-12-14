@@ -52,15 +52,8 @@ def load_simple_env(path: Path) -> None:
 
 
 def validate_config(args):
-    provider = os.getenv("DATABASE_PROVIDER", "local").strip().lower()
-    if provider == "local" and os.getenv("APP_ENV", "development").lower() == "production":
-        raise RuntimeError("Production requires DATABASE_PROVIDER=postgres or cloudsync")
-    if provider == "cloudsync":
-        for name in ("CLOUDSYNC_DATABASE_ID", "CLOUDSYNC_API_KEY", "CLOUDSYNC_EXTENSION_PATH"):
-            if not os.getenv(name):
-                raise RuntimeError(f"{name} is required")
-    if provider in {"postgres", "postgresql"} and not os.getenv("DATABASE_URL"):
-        raise RuntimeError("DATABASE_URL is required for DATABASE_PROVIDER=postgres")
+    if not os.getenv("DATABASE_URL", "").strip():
+        raise RuntimeError("DATABASE_URL is required for PostgreSQL")
     if not args.once and not args.set_anchor and not os.getenv("TELEGRAM_BOT_TOKEN"):
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
 

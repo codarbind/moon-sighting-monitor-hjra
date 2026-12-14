@@ -35,21 +35,37 @@ class Telegram:
                 with urllib.request.urlopen(request, timeout=timeout) as response:
                     body = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
+                try:
+                    error_body = json.loads(exc.read().decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    error_body = {}
+                description = (
+                    error_body.get("description")
+                    if isinstance(error_body, dict) else None
+                )
                 if exc.code == 429:
+                    parameters = (
+                        error_body.get("parameters", {})
+                        if isinstance(error_body, dict) else {}
+                    )
                     try:
-                        retry_body = json.loads(exc.read().decode("utf-8"))
-                        retry_after = int(retry_body.get("parameters", {}).get("retry_after", 1))
-                    except (ValueError, json.JSONDecodeError):
+                        retry_after = int(parameters.get("retry_after", 1))
+                    except (AttributeError, TypeError, ValueError):
                         retry_after = 1
                     if attempt + 1 < retries:
                         time.sleep(retry_after)
                         continue
-                raise RuntimeError(f"Telegram {method} failed with HTTP {exc.code}") from exc
+                message = f"Telegram {method} failed with HTTP {exc.code}"
+                if description:
+                    message += f": {description}"
+                raise RuntimeError(message) from exc
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
                 if attempt + 1 < retries:
                     time.sleep(0.5 * (attempt + 1))
                     continue
-                raise RuntimeError(f"Telegram {method} failed") from exc
+                reason = getattr(exc, "reason", exc)
+                raise RuntimeError(
+                    f"Telegram {method} failed: {reason}") from exc
             if not body.get("ok"):
                 raise RuntimeError(body.get("description", "Telegram rejected request"))
             return body["result"]

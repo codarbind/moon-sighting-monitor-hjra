@@ -4,15 +4,15 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from service import MonitorService
-from storage import Database
 import main
 from postgres_database import PostgresDatabase, _PostgresConnection
+from postgres_test_support import new_test_database
 from scheduler import run_background_scheduler
 
 
 class NotificationQueueTests(unittest.TestCase):
     def setUp(self):
-        self.db = Database(":memory:")
+        self.db = new_test_database()
 
     def tearDown(self):
         self.db.conn.close()
@@ -40,6 +40,57 @@ class NotificationQueueTests(unittest.TestCase):
         self.db.complete_deliveries([("queued", "lease", 7, False, "TELEGRAM_ERROR",
                                      datetime.now(timezone.utc) + timedelta(hours=1))])
         self.assertEqual([], self.db.claim_due_deliveries())
+
+    def test_failure_detail_is_durable_and_visible_while_retry_is_pending(self):
+        self._schedule("failure-detail")
+        claimed = self.db.claim_due_deliveries()[0]
+        retry_at = datetime.now(timezone.utc) + timedelta(minutes=2)
+        detail = "RuntimeError: Telegram sendMessage failed with HTTP 403"
+
+        self.db.complete_deliveries([(
+            "queued", "failure-detail", 7, False, "TELEGRAM_ERROR",
+            retry_at, claimed["lease_until"], detail,
+        )])
+        failed = self.db.conn.execute(
+            "SELECT status,error_code,status_detail,next_attempt_at "
+            "FROM deliveries WHERE event_key='failure-detail'"
+        ).fetchone()
+        self.assertEqual(("failed", "TELEGRAM_ERROR", detail),
+                         (failed["status"], failed["error_code"], failed["status_detail"]))
+
+        self.assertEqual("failure-detail", self.db.claim_due_deliveries(
+            now=retry_at)[0]["event_key"])
+        pending = self.db.conn.execute(
+            "SELECT status,error_code,status_detail FROM deliveries "
+            "WHERE event_key='failure-detail'"
+        ).fetchone()
+        self.assertEqual(("pending", "TELEGRAM_ERROR", detail),
+                         (pending["status"], pending["error_code"], pending["status_detail"]))
+
+    def test_skipped_delivery_keeps_its_reason(self):
+        self._schedule("skipped")
+        self.db.skip_scheduled_delivery(
+            "queued", "skipped", 7, status_detail="Delivery grace period elapsed.")
+        row = self.db.conn.execute(
+            "SELECT status,status_detail FROM deliveries WHERE event_key='skipped'"
+        ).fetchone()
+        self.assertEqual(("skipped", "Delivery grace period elapsed."),
+                         (row["status"], row["status_detail"]))
+
+    def test_preference_cancellation_keeps_its_reason(self):
+        self.db.upsert_user(7, 7)
+        scheduled_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.db.schedule_deliveries([(
+            "worship_reminder", "zuhr:2026-12-13:Africa/Lagos", 7,
+            scheduled_at.isoformat(), "Chat 7", '{"text":"Zuhr"}',
+        )])
+
+        self.db.set_user(7, "prayer_reminders", 0)
+        row = self.db.conn.execute(
+            "SELECT status,status_detail FROM deliveries WHERE event_key LIKE 'zuhr:%'"
+        ).fetchone()
+        self.assertEqual("cancelled", row["status"])
+        self.assertIn("prayer reminders", row["status_detail"])
 
     def test_claim_does_not_reclaim_stale_notifications(self):
         now = datetime.now(timezone.utc)
@@ -86,7 +137,7 @@ class NotificationQueueTests(unittest.TestCase):
             "WHERE event_key='reschedule'").fetchone()
         self.assertEqual(
             (changed_time.isoformat(), "scheduled", "New recipient", '{"text":"updated"}'),
-            tuple(row))
+            tuple(row[key] for key in ("scheduled_at", "status", "recipient", "payload")))
 
         sent_time = now - timedelta(minutes=1)
         self._schedule("sent", sent_time)
@@ -102,7 +153,7 @@ class NotificationQueueTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(
             (sent_time.isoformat(), "sent", '{"text":"hello"}'),
-            tuple(sent_row))
+            tuple(sent_row[key] for key in ("scheduled_at", "status", "payload")))
 
     def test_dispatcher_only_claims_queue_and_never_reads_subscribers(self):
         self._schedule("dispatch")
@@ -147,10 +198,11 @@ class NotificationQueueTests(unittest.TestCase):
         self.assertEqual(4, len(set(keys)))
 
     def test_storage_error_is_logged_and_propagated(self):
-        self.db.conn.close()
-        with self.assertLogs("storage", level="ERROR") as logs:
-            with self.assertRaises(Exception):
-                self.db.get_state("missing")
+        with patch.object(self.db.conn, "execute",
+                          side_effect=RuntimeError("database unavailable")):
+            with self.assertLogs("storage", level="ERROR") as logs:
+                with self.assertRaises(RuntimeError):
+                    self.db.get_state("missing", fresh=True)
         self.assertIn("storage.state.read.failed", "\n".join(logs.output))
 
     def test_startup_precompute_runs_once_per_process(self):

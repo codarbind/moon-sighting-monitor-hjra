@@ -5,7 +5,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from service import MonitorService
-from storage import Database
+from postgres_test_support import new_test_database
 from worship_reminders import scheduled_reminders
 
 
@@ -14,7 +14,7 @@ LAGOS = ZoneInfo("Africa/Lagos")
 
 class MonthEndTests(unittest.TestCase):
     def setUp(self):
-        self.db = Database(":memory:")
+        self.db = new_test_database()
         self.service = MonitorService(db=self.db)
         self.service.calendar.set_anchor("Shaban", "2026-12-01")
         self.now = datetime(2026, 12, 29, 18, 45, tzinfo=LAGOS)

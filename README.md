@@ -1,16 +1,16 @@
 # Nigerian Moon-Sighting Monitor
 
-An always-running, standard-library Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. SQLite stores users, calendar anchors, posts, declarations, reminder completions, activity, and per-recipient notification delivery state.
+An always-running Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. PostgreSQL stores users, calendar anchors, posts, declarations, reminder completions, activity, and per-recipient notification delivery state.
 
 ## Setup
 
-1. Copy `.env.example` to `.env`. Create a bot with Telegram's **@BotFather** and set `TELEGRAM_BOT_TOKEN`. Set `TELEGRAM_ADMIN_IDS` to your numeric Telegram user ID (comma-separated for more admins).
+1. Copy `.env.example` to `.env`. Set `DATABASE_URL` to a PostgreSQL connection URL. Create a bot with Telegram's **@BotFather** and set `TELEGRAM_BOT_TOKEN`. Set `TELEGRAM_ADMIN_IDS` to your numeric Telegram user ID (comma-separated for more admins).
 2. Optionally add OpenRouter credentials. Automatic broadcasting deliberately requires OpenRouter verification; without it, candidates are stored but never treated as official declarations.
 3. Set a trusted local Hijri anchor: the Gregorian date corresponding to Hijri day 1, taken from an authoritative Nigerian declaration or calendar:
 
    `py main.py --set-anchor Shaban 2026-02-17`
 
-4. Start the web process: `py main.py`. In local development, `RUN_SCHEDULER_IN_WEB=true` runs periodic jobs in the same process. For a recovery run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
+4. Start the web process: `py main.py`. `RUN_SCHEDULER_IN_WEB=true` runs periodic jobs in the same process. For a recovery run use `py main.py --once`; `py main.py --check-now` requests an RSS check, which still runs only on Hijri day 29.
 
 ## Automatic calendar initialization
 
@@ -64,10 +64,13 @@ Set `ADMIN_DASHBOARD_TOKEN` to a long, unique secret, then open
 `https://<your-service-host>/admin/reminders` and authenticate with username
 `admin` and that token as the password. The dashboard refreshes every 15 seconds
 and uses `TIMEZONE` for its daily boundary; worship reminder times remain in each
-recipient's configured timezone. Scheduled, in-progress, sent, failed, and
-skipped states are read from the same durable delivery ledger used for
-idempotency and retries. “Sent” means Telegram accepted the message; the Telegram
-Bot API does not expose recipient delivery or read receipts. Keep the dashboard
+recipient's configured timezone. Scheduled, in-progress, sent, failed, skipped,
+and cancelled states are read from the durable delivery ledger used for
+idempotency and retries, with attempt timing and status details. Failed
+deliveries show the latest captured error and retry time; skipped and cancelled
+occurrences show the recorded reason when available. “Sent” means Telegram
+accepted the message; the Bot API does not provide recipient delivery/read
+receipts. Keep the dashboard
 behind HTTPS and do not reuse the Telegram webhook secret.
 
 Bot messages use Telegram HTML parse mode. Plain text is escaped before sending,
@@ -75,11 +78,13 @@ and heading lines are bolded to keep dynamic content safe and readable.
 
 Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. The browser notification dashboard is at `/admin/reminders`. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
 
-It starts checking after 22:00 Africa/Lagos on Hijri day 29. Admin monitoring does not bypass the day-29 restriction. White Days reminders run on anchor-derived Hijri days 13 and 14. SQLite delivery keys prevent duplicates after restarts.
+It starts checking after 22:00 Africa/Lagos on Hijri day 29. Admin monitoring does not bypass the day-29 restriction. White Days reminders run on anchor-derived Hijri days 13 and 14. PostgreSQL delivery keys prevent duplicates after restarts.
 
 ## Tests
 
-`py -m unittest discover -s tests -v` — tests are local and never send Telegram messages.
+Set `TEST_DATABASE_URL` to a disposable PostgreSQL database whose name contains
+`test`, then run `py -m unittest discover -s tests -v`. Tests clear that
+database's application tables and never send Telegram messages.
 
 ## VPS / systemd
 
@@ -134,63 +139,19 @@ recover on the next run within each job's existing grace/retry policy; no catch-
 stale notifications. For Render Free, use the single web service in `render.yaml`; do not
 create the separate paid Cron services.
 
-### CloudSync
+### PostgreSQL
 
-`DATABASE_PROVIDER=cloudsync` uses a durable local SQLite replica and synchronizes
-it to a CloudSync managed database. It requires the officially supplied CloudSync
-SQLite extension:
-
-1. Obtain `CLOUDSYNC_DATABASE_ID`, `CLOUDSYNC_API_KEY`, and the supported SQLite extension
-   module from CloudSync.
-2. Set `CLOUDSYNC_EXTENSION_PATH` to the extension file available to the Render process.
-3. In the CloudSync dashboard's Database Setup, create and deploy the application
-   tables with the same schema as `storage.py`: `state`, `users`, `posts`,
-   `declarations`, `deliveries`, `processed_updates`, `activity`,
-   `calendar_audit`, `calendar_initializations`, `workflow_events`, and
-   `scheduler_locks`. The `users`
-   table must also include the additive `worship_reminders`, `sunnah_fasting_reminders`,
-   `prayer_reminders`, `duha_tahajjud_reminders`, `khaf_thursday_reminders`, and
-   `khaf_friday_reminders` integer columns. Enable
-   CloudSync for each table. The `deliveries` table must also contain the
-   additive columns `scheduled_at TEXT NOT NULL DEFAULT ''`,
-   `attempted_at TEXT NOT NULL DEFAULT ''`,
-   `status TEXT NOT NULL DEFAULT 'sent'`,
-   `attempt_count INTEGER NOT NULL DEFAULT 1`, `error_code TEXT`, and
-   `recipient TEXT NOT NULL DEFAULT ''`; add these columns to an existing
-   CloudSync deployment before upgrading the application.
-4. Set a writable `DATABASE_PATH` for the local replica (for example
-   `data/monitor.sqlite3`) and add all environment values to Render; never commit
-   the API key. A persistent disk is recommended for the replica, although the
-   cloud database remains the recovery source after a restart.
-5. On startup the application creates the local schema, calls `cloudsync_init(...)`
-   for every application table, configures network authentication, and runs
-   `cloudsync_network_sync()`. Each committed write is synchronized and startup
-   fails if the first remote synchronization cannot complete.
-
-The current schema uses Telegram IDs and local audit integers as keys. Run only
-one writer instance of this service against this database; multiple independent
-writers would require a UUID-key schema migration.
-
-No public Python CloudSync SDK or endpoint could be verified for this database ID, and the
-generic package named `cloudsync` on PyPI is unrelated file synchronization software. Therefore
-the application intentionally does not invent a REST protocol or silently use local SQLite in
-production. A local SQLite database is used only when `APP_ENV` is not `production` and
-`DATABASE_PROVIDER=local`.
-
-### PostgreSQL (recommended)
-
-For a server-hosted bot, PostgreSQL is the recommended production store. It is
-the single durable source of truth and does not require a CloudSync extension,
-local replica, or schema-hash setup. Set these deployment variables:
+PostgreSQL is the only supported database in development and production. Set
+the connection URL:
 
 ```text
-DATABASE_PROVIDER=postgres
 DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require
 ```
 
 The application creates and migrates its tables at startup. Use the complete
-connection URL from your PostgreSQL provider and keep it secret. The SQLite and
-CloudSync adapters remain available only for existing development deployments.
+connection URL from your PostgreSQL provider and keep it secret. Tests use a
+separate disposable PostgreSQL database through `TEST_DATABASE_URL`; its name
+must include `test`, because each test clears its application tables.
 
 ### Telegram webhooks
 

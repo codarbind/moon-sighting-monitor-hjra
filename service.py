@@ -7,7 +7,6 @@ import re
 import time
 import uuid
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from hijri_calendar import (
@@ -17,7 +16,7 @@ from moon_rss import fetch_recent_tweets
 from moon_scoring import score_tweet
 from moon_verifier import verify_tweet
 from moon_months import get_next_month
-from storage import Database
+from storage import create_database
 from telegram_api import Telegram
 from worship_reminders import REMINDERS, due_reminders, scheduled_reminders
 
@@ -41,8 +40,8 @@ CONFIRMABLE_REMINDERS = {"duha_early", "duha_late", "khaf_thursday", "khaf_frida
 
 
 class MonitorService:
-    def __init__(self, path: Path | None = None, db=None, *, recover_calendar=True):
-        self.db = db or Database(path)
+    def __init__(self, db=None, *, recover_calendar=True):
+        self.db = db or create_database()
         self.calendar = HijriCalendar(self.db)
         self.telegram = Telegram(os.getenv("TELEGRAM_BOT_TOKEN", ""))
         ids = os.getenv("TELEGRAM_ADMIN_IDS", "") or os.getenv("TELEGRAM_ADMIN_ID", "")
@@ -76,18 +75,27 @@ class MonitorService:
             else:
                 self.telegram.send(chat, text, reply_markup)
         except Exception as exc:
+            error_detail = self._delivery_error_detail(exc)
             self.db.update_delivery_status(
-                kind, event, chat, "failed", error_code="TELEGRAM_ERROR")
-            self.db.log("ERROR", str(exc))
+                kind, event, chat, "failed", error_code="TELEGRAM_ERROR",
+                status_detail=error_detail)
+            self.db.log("ERROR", error_detail)
             self.db.log_event("ERROR", "telegram", "notification_dispatch",
                               result="FAILED", error_code="TELEGRAM_ERROR",
-                              message=f"{kind}:{event} chat={chat}: {exc}")
-            LOG.warning("Telegram delivery: %s", exc)
+                              message=f"{kind}:{event} chat={chat}: {error_detail}")
+            LOG.warning("Telegram delivery: %s", error_detail)
             return False
         self.db.update_delivery_status(kind, event, chat, "sent")
         self.db.log_event("INFO", "telegram", "notification_dispatch",
                           result="SENT", message=f"{kind}:{event} chat={chat}")
         return True
+
+    def _delivery_error_detail(self, exc):
+        detail = f"{type(exc).__name__}: {exc}"
+        token = self.telegram.token
+        if token:
+            detail = detail.replace(token, "[redacted]")
+        return " ".join(detail.split())[:1000]
 
     def reconcile_notification_schedule(self, now=None, *, trigger="schedule_cron"):
         """Persist the bounded notification horizon; never called by dispatch.
@@ -216,10 +224,11 @@ class MonitorService:
                 LOG.info("notification.dispatch.send.succeeded kind=%s event_key=%s chat_id=%s attempt_count=%s", *fields)
                 outcomes.append((row["kind"], row["event_key"], row["chat_id"], True, None,
                                  None, row.get("lease_until")))
-            except Exception:
+            except Exception as exc:
                 failed += 1
                 LOG.exception("notification.dispatch.send.failed kind=%s event_key=%s chat_id=%s attempt_count=%s",
                               *fields)
+                error_detail = self._delivery_error_detail(exc)
                 base = max(1, int(os.getenv("NOTIFICATION_RETRY_BASE_SECONDS", "60")))
                 delay = min(base * (2 ** max(0, row["attempt_count"] - 1)),
                             max(base, int(os.getenv("NOTIFICATION_RETRY_MAX_SECONDS", "3600"))))
@@ -234,7 +243,7 @@ class MonitorService:
                              *fields, next_retry.isoformat())
                 outcomes.append((row["kind"], row["event_key"], row["chat_id"], False,
                                  "TELEGRAM_ERROR", next_retry,
-                                 row.get("lease_until")))
+                                 row.get("lease_until"), error_detail))
         try:
             self.db.complete_deliveries(outcomes, dispatch_now)
         except Exception:
@@ -296,6 +305,53 @@ class MonitorService:
             "khaf_friday": "khaf_friday_reminders",
             "baqarah": "baqarah_reminders",
         }
+        users_by_chat = {user["chat_id"]: user for user in users}
+        grace_seconds = max(
+            0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
+
+        def skipped_reason(row):
+            try:
+                scheduled = datetime.fromisoformat(row["scheduled_at"])
+            except (TypeError, ValueError):
+                return "The stored scheduled time is invalid."
+            if scheduled.tzinfo is None:
+                scheduled = scheduled.replace(tzinfo=timezone.utc)
+            if current_utc > scheduled.astimezone(timezone.utc) + timedelta(
+                    seconds=grace_seconds):
+                return "The delivery grace period elapsed before dispatch."
+
+            user = users_by_chat.get(row["chat_id"])
+            if not user:
+                return "The recipient record no longer exists."
+            if row["kind"] == "worship_reminder":
+                parts = row["event_key"].split(":", 2)
+                reminder_id = parts[0]
+                if not user["worship_reminders"]:
+                    return "Worship reminders were disabled before dispatch."
+                category = next(
+                    (item[1] for item in REMINDERS if item[0] == reminder_id),
+                    None,
+                )
+                preference = category_preferences.get(category)
+                if preference and not user[preference]:
+                    label = next(
+                        (label for label, field in SETTING_LABELS
+                         if field == preference),
+                        preference.replace("_", " "),
+                    )
+                    return f"{label} was disabled before dispatch."
+                if len(parts) == 3 and parts[2] != self._user_timezone(user).key:
+                    return "The recipient timezone changed after scheduling."
+            elif row["kind"] in {"daily_hijri", "islamic_new_day"}:
+                if not user["daily_hijri"]:
+                    return "Daily Hijri notifications were disabled before dispatch."
+            elif row["kind"] == "reminder":
+                if not user["fasting_reminders"]:
+                    return "White Days fasting reminders were disabled before dispatch."
+                day = row["event_key"].rsplit(":", 1)[-1]
+                if day not in user["reminder_days"].split(","):
+                    return f"The {day}th White Days reminder is not enabled."
+            return "The occurrence is no longer in the active schedule."
         for user in users:
             user_timezone = self._user_timezone(user)
             for local_date in local_dates:
@@ -317,11 +373,9 @@ class MonitorService:
                     else:
                         event = f"{reminder_id}:{local_date.isoformat()}:{user_timezone.key}"
                         kind = "worship_reminder"
-                    grace = max(
-                        0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
                     schedule(
                         kind, event, user, scheduled_local,
-                        timedelta(seconds=grace))
+                        timedelta(seconds=grace_seconds))
 
         for local_date in local_dates:
             lagos_midnight = datetime.combine(
@@ -354,7 +408,8 @@ class MonitorService:
                 start_utc.isoformat(), end_utc.isoformat()):
             key = (row["kind"], row["event_key"], row["chat_id"])
             if row["status"] == "scheduled" and key not in active:
-                self.db.skip_scheduled_delivery(*key)
+                self.db.skip_scheduled_delivery(
+                    *key, status_detail=skipped_reason(row))
         self._schedule_sync_key = sync_key
 
     @staticmethod
@@ -365,6 +420,15 @@ class MonitorService:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone_info).strftime("%H:%M:%S")
+
+    @staticmethod
+    def _dashboard_timestamp(value, timezone_info):
+        if not value:
+            return None
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone_info).strftime("%Y-%m-%d %H:%M:%S")
 
     @staticmethod
     def _notification_label(kind, event):
@@ -408,11 +472,24 @@ class MonitorService:
                 "status": row["status"],
                 "attempts": row["attempt_count"],
                 "error_code": row["error_code"],
+                "status_detail": row["status_detail"] or {
+                    "scheduled": "Waiting for its scheduled time.",
+                    "pending": "Claimed by a dispatcher; awaiting completion.",
+                    "sent": "Telegram accepted the message; recipient delivery is not confirmed.",
+                    "failed": "Delivery failed; no error detail was captured.",
+                    "skipped": "Skipped; no reason was recorded.",
+                    "cancelled": "Cancelled; no reason was recorded.",
+                }.get(row["status"], ""),
+                "last_activity_time": self._dashboard_time(
+                    row["attempted_at"] or row["updated_at"], dashboard_timezone),
+                "next_attempt_time": self._dashboard_timestamp(
+                    row["next_attempt_at"], dashboard_timezone),
             })
         sent = sum(row["status"] == "sent" for row in records)
         failed = sum(row["status"] == "failed" for row in records)
         pending = sum(row["status"] in {"scheduled", "pending"} for row in records)
         skipped = sum(row["status"] == "skipped" for row in records)
+        cancelled = sum(row["status"] == "cancelled" for row in records)
         attempted = sent + failed
         return {
             "date": local_now.date().isoformat(),
@@ -424,6 +501,7 @@ class MonitorService:
                 "pending": pending,
                 "failed": failed,
                 "skipped": skipped,
+                "cancelled": cancelled,
                 "intended_recipients": len({row["chat_id"] for row in records}),
                 "successful_dispatch_rate": (
                     sent / attempted if attempted else None
@@ -435,7 +513,7 @@ class MonitorService:
             ],
             "history": [
                 delivery for delivery in deliveries
-                if delivery["status"] in {"sent", "failed", "skipped"}
+                if delivery["status"] in {"sent", "failed", "skipped", "cancelled"}
             ],
         }
 
@@ -1837,7 +1915,7 @@ class MonitorService:
                 f"Hijri: {current or 'not configured'}\n"
                 f"Subscribers: {counts}\n"
                 f"Monitoring: {self.db.get_state('monitoring') or '0'}\n"
-                f"CloudSync/Database: {db_healthy}\n"
+                f"PostgreSQL: {db_healthy}\n"
                 f"Last RSS fetch: {self.db.get_state('last_rss_fetch') or 'never'}\n"
                 f"Last declaration: {self.db.get_state('last_declaration_detected') or 'never'}\n"
                 f"Last daily broadcast: {self.db.get_state('last_daily_broadcast') or 'never'}"

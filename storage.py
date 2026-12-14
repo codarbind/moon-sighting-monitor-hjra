@@ -1,29 +1,16 @@
-"""SQLite persistence with idempotency keys for service recovery."""
+"""Shared PostgreSQL persistence operations."""
 from __future__ import annotations
 
-import sqlite3
-import threading
 import os
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 
 logger = logging.getLogger(__name__)
 
 
 class Database:
-    def __init__(self, path: Path | str):
-        if str(path) != ":memory:":
-            path = Path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, timeout=15, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.lock = threading.RLock()
-        self._init_state_cache()
-        self.init()
 
     # State is read on virtually every scheduler tick and command.  Most keys
     # are configuration/anchor values and are safe to retain until this process
@@ -78,216 +65,6 @@ class Database:
         logger.info("state cache stats: %s", stats)
         return stats
 
-    def init(self):
-        with self.lock:
-            self.conn.executescript("""
-                CREATE TABLE IF NOT EXISTS schema_migrations(
-                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS state(
-                    key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS users(
-                    chat_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL DEFAULT 0,
-                    announcements INTEGER NOT NULL DEFAULT 0,
-                    reminders INTEGER NOT NULL DEFAULT 0,
-                    reminder_days TEXT NOT NULL DEFAULT '13,14',
-                    daily_hijri INTEGER NOT NULL DEFAULT 0,
-                    fasting_reminders INTEGER NOT NULL DEFAULT 0,
-                    worship_reminders INTEGER NOT NULL DEFAULT 0,
-                    sunnah_fasting_reminders INTEGER NOT NULL DEFAULT 0,
-                    prayer_reminders INTEGER NOT NULL DEFAULT 0,
-                    duha_tahajjud_reminders INTEGER NOT NULL DEFAULT 0,
-                    khaf_thursday_reminders INTEGER NOT NULL DEFAULT 0,
-                    khaf_friday_reminders INTEGER NOT NULL DEFAULT 0,
-                    baqarah_reminders INTEGER NOT NULL DEFAULT 0,
-                    timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
-                    language TEXT NOT NULL DEFAULT 'en',
-                    registered_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS posts(
-                    post_id TEXT PRIMARY KEY, url TEXT, text TEXT NOT NULL DEFAULT '',
-                    published_at TEXT, score INTEGER NOT NULL DEFAULT 0,
-                    matched TEXT NOT NULL DEFAULT '', seen_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS declarations(
-                    id INTEGER PRIMARY KEY, post_id TEXT UNIQUE NOT NULL DEFAULT '',
-                    month TEXT NOT NULL DEFAULT '', first_day TEXT,
-                    verification TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS deliveries(
-                    kind TEXT NOT NULL DEFAULT '', event_key TEXT NOT NULL DEFAULT '',
-                    chat_id INTEGER NOT NULL DEFAULT 0, sent_at TEXT NOT NULL DEFAULT '',
-                    scheduled_at TEXT NOT NULL DEFAULT '',
-                    attempted_at TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'sent',
-                    attempt_count INTEGER NOT NULL DEFAULT 1,
-                    error_code TEXT,
-                    recipient TEXT NOT NULL DEFAULT '',
-                    payload TEXT NOT NULL DEFAULT '',
-                    lease_until TEXT NOT NULL DEFAULT '',
-                    next_attempt_at TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY(kind, event_key, chat_id));
-                CREATE TABLE IF NOT EXISTS worship_reminder_completions(
-                    user_id INTEGER NOT NULL, reminder_id TEXT NOT NULL,
-                    local_date TEXT NOT NULL, completed_at TEXT NOT NULL,
-                    PRIMARY KEY(user_id, reminder_id, local_date));
-                CREATE TABLE IF NOT EXISTS processed_updates(
-                    update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS activity(
-                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
-                    level TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS calendar_audit(
-                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT '',
-                    administrator_id INTEGER, previous_pair TEXT,
-                    new_pair TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
-                    source TEXT, declaration_link TEXT);
-                CREATE TABLE IF NOT EXISTS calendar_initializations(
-                    initialization_id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL DEFAULT 'NOT_STARTED',
-                    started_at TEXT,
-                    last_attempt_at TEXT,
-                    attempt_number INTEGER NOT NULL DEFAULT 0,
-                    max_attempts INTEGER NOT NULL DEFAULT 10,
-                    next_retry_at TEXT,
-                    last_rss_fetch_status TEXT,
-                    last_http_status INTEGER,
-                    last_candidate_post_id TEXT,
-                    last_candidate_score INTEGER,
-                    llm_verification_status TEXT,
-                    verification_confidence REAL,
-                    verification_response TEXT,
-                    failure_reason TEXT,
-                    final_calendar_anchor TEXT,
-                    administrator_review_status TEXT,
-                    completion_at TEXT,
-                    updated_at TEXT NOT NULL DEFAULT '');
-                CREATE TABLE IF NOT EXISTS month_end_decisions(
-                    decision_id TEXT PRIMARY KEY, month TEXT NOT NULL, year INTEGER NOT NULL,
-                    current_day INTEGER NOT NULL, proposed_day INTEGER NOT NULL,
-                    proposed_month TEXT NOT NULL, proposed_year INTEGER NOT NULL,
-                    proposed_gregorian TEXT NOT NULL, alternative_day INTEGER NOT NULL,
-                    alternative_month TEXT NOT NULL, alternative_year INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'PENDING_REVIEW', reason TEXT NOT NULL DEFAULT '',
-                    rss_status TEXT NOT NULL DEFAULT '', announcement_post_id TEXT,
-                    announcement_link TEXT, evidence TEXT, created_at TEXT NOT NULL,
-                    review_deadline TEXT NOT NULL, reviewed_by INTEGER, reviewed_at TEXT,
-                    previous_decision TEXT, finalized_at TEXT, notification_status TEXT NOT NULL DEFAULT 'PENDING');
-                CREATE TABLE IF NOT EXISTS workflow_events(
-                    id INTEGER PRIMARY KEY,
-                    created_at TEXT NOT NULL DEFAULT '',
-                    initialization_id TEXT,
-                    level TEXT NOT NULL DEFAULT '',
-                    component TEXT NOT NULL DEFAULT '',
-                    event_type TEXT NOT NULL DEFAULT '',
-                    telegram_update_id INTEGER,
-                    candidate_post_id TEXT,
-                    attempt_number INTEGER,
-                    result TEXT,
-                    error_code TEXT,
-                    duration_ms INTEGER,
-                    message TEXT);
-                CREATE TABLE IF NOT EXISTS scheduler_locks(
-                    name TEXT PRIMARY KEY, holder TEXT NOT NULL,
-                    expires_at TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS idx_users_announcements ON users(announcements);
-                CREATE INDEX IF NOT EXISTS idx_users_reminders ON users(reminders);
-            """)
-            self.conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?) ON CONFLICT(version) DO NOTHING",
-                (self.now(),))
-            delivery_columns = {
-                row["name"] for row in self.conn.execute(
-                    "PRAGMA table_info(deliveries)").fetchall()
-            }
-            delivery_migrations = {
-                "scheduled_at": "TEXT NOT NULL DEFAULT ''",
-                "attempted_at": "TEXT NOT NULL DEFAULT ''",
-                "status": "TEXT NOT NULL DEFAULT 'sent'",
-                "attempt_count": "INTEGER NOT NULL DEFAULT 1",
-                "error_code": "TEXT",
-                "recipient": "TEXT NOT NULL DEFAULT ''",
-                "payload": "TEXT NOT NULL DEFAULT ''",
-                "lease_until": "TEXT NOT NULL DEFAULT ''",
-                "next_attempt_at": "TEXT NOT NULL DEFAULT ''",
-                "created_at": "TEXT NOT NULL DEFAULT ''",
-                "updated_at": "TEXT NOT NULL DEFAULT ''",
-            }
-            for column, definition in delivery_migrations.items():
-                if column not in delivery_columns:
-                    self.conn.execute(
-                        f"ALTER TABLE deliveries ADD COLUMN {column} {definition}")
-            self.conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_deliveries_scheduled_at "
-                "ON deliveries(scheduled_at)")
-            self.conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_deliveries_claimable "
-                "ON deliveries(status,scheduled_at,lease_until)")
-            self.conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?) "
-                "ON CONFLICT(version) DO NOTHING",
-                (self.now(),))
-            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_month_end_pending ON month_end_decisions(status,review_deadline)")
-            self.conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(5,?) ON CONFLICT(version) DO NOTHING",
-                (self.now(),))
-            user_columns = {
-                row["name"] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()
-            }
-            migrations = {
-                "daily_hijri": "INTEGER NOT NULL DEFAULT 0",
-                "fasting_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "worship_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "sunnah_fasting_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "prayer_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "duha_tahajjud_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "khaf_thursday_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "khaf_friday_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "baqarah_reminders": "INTEGER NOT NULL DEFAULT 0",
-                "language": "TEXT NOT NULL DEFAULT 'en'",
-                "username": "TEXT",
-                "first_name": "TEXT",
-                "last_name": "TEXT",
-                "display_name": "TEXT",
-                "language_code": "TEXT",
-                "is_bot": "INTEGER NOT NULL DEFAULT 0",
-                "private_chat_id": "INTEGER",
-                "first_interaction_at": "TEXT",
-                "last_interaction_at": "TEXT",
-                "last_interaction_type": "TEXT",
-                "last_command": "TEXT",
-                "last_known_chat_type": "TEXT",
-                "account_status": "TEXT NOT NULL DEFAULT 'active'",
-                "timezone": "TEXT NOT NULL DEFAULT 'Africa/Lagos'",
-                "moon_sighting_subscription": "INTEGER NOT NULL DEFAULT 0",
-                "privacy_notice_accepted": "INTEGER NOT NULL DEFAULT 0",
-            }
-            for column, definition in migrations.items():
-                if column not in user_columns:
-                    self.conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
-            post_columns = {
-                row["name"] for row in self.conn.execute("PRAGMA table_info(posts)").fetchall()
-            }
-            post_migrations = {
-                "title": "TEXT",
-                "description": "TEXT",
-                "raw_response": "TEXT",
-                "source_account": "TEXT",
-            }
-            for column, definition in post_migrations.items():
-                if column not in post_columns:
-                    self.conn.execute(f"ALTER TABLE posts ADD COLUMN {column} {definition}")
-            self.conn.execute(
-                "UPDATE users SET fasting_reminders=reminders "
-                "WHERE fasting_reminders=0 AND reminders=1")
-            self.conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(2,?) ON CONFLICT(version) DO NOTHING",
-                (self.now(),))
-            self.conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?) ON CONFLICT(version) DO NOTHING",
-                (self.now(),))
-            self.conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(6,?) ON CONFLICT(version) DO NOTHING",
-                (self.now(),))
-            self.conn.commit()
 
     @staticmethod
     def now():
@@ -510,10 +287,15 @@ class Database:
                     kinds = ("daily_hijri", "islamic_new_day", "reminder", "worship_reminder")
                 if kinds:
                     placeholders = ",".join("?" for _ in kinds)
+                    status_detail = (
+                        "Cancelled because the recipient timezone changed."
+                        if field == "timezone"
+                        else f"Cancelled because {field.replace('_', ' ')} was disabled or changed."
+                    )
                     self.conn.execute(
-                        f"UPDATE deliveries SET status='cancelled',updated_at=? WHERE chat_id=? "
+                        f"UPDATE deliveries SET status='cancelled',status_detail=?,updated_at=? WHERE chat_id=? "
                         f"AND status IN ('scheduled','failed') AND scheduled_at>? AND kind IN ({placeholders})",
-                        (self.now(), chat_id, self.now(), *kinds))
+                        (status_detail, self.now(), chat_id, self.now(), *kinds))
             self._schedule_revision += 1
 
     def user(self, chat_id):
@@ -720,7 +502,7 @@ class Database:
                 # One set lookup lets reconciliation report useful counts without
                 # rewriting every active occurrence on each run.
                 existing = {}
-                # Keep SQLite's bound-variable limit intact for large audiences.
+                # Bound parameter counts for large recipient sets.
                 for chunk_start in range(0, len(rows), 250):
                     chunk = rows[chunk_start:chunk_start + 250]
                     clauses = " OR ".join("(kind=? AND event_key=? AND chat_id=?)" for _ in chunk)
@@ -752,7 +534,8 @@ class Database:
                         recipient=excluded.recipient,
                         payload=excluded.payload,
                         updated_at=excluded.updated_at,
-                        status='scheduled'
+                        status='scheduled',
+                        status_detail=''
                     WHERE deliveries.status IN ('cancelled','skipped')
                        OR (deliveries.status='scheduled' AND (
                            deliveries.scheduled_at<>excluded.scheduled_at
@@ -811,8 +594,7 @@ class Database:
         return dispatch_at if dispatch_at.tzinfo else dispatch_at.replace(tzinfo=timezone.utc)
 
     def claim_due_deliveries(self, now=None, batch_size=None, lease_seconds=None):
-        """Claim a bounded due batch.  SQLite serializes writers; PostgreSQL
-        overrides this with ``FOR UPDATE SKIP LOCKED`` for multi-worker use."""
+        """Claim a bounded due batch using PostgreSQL row-level locking."""
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
@@ -840,7 +622,7 @@ class Database:
                 keys = [(row["kind"], row["event_key"], row["chat_id"]) for row in rows]
                 if keys:
                     self.conn.executemany("""UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
-                    attempted_at=?,lease_until=?,error_code=NULL,updated_at=?
+                    attempted_at=?,lease_until=?,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
                         [(now_text, lease.isoformat(), now_text) + key for key in keys])
                 claimed = []
@@ -880,26 +662,28 @@ class Database:
                 guarded_failed = [item for item in failed if len(item) > 6 and item[6]]
                 legacy_failed = [item for item in failed if item not in guarded_failed]
                 if guarded_sent:
-                    cursor = self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,status_detail='',updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=? AND status='pending' AND lease_until=?""",
                         [(now_text, now_text, now_text, *item[:3], item[6]) for item in guarded_sent])
                     affected += max(0, cursor.rowcount)
                 if legacy_sent:
-                    cursor = self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,updated_at=?
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,lease_until='',error_code=NULL,status_detail='',updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
                         [(now_text, now_text, now_text, *item[:3]) for item in legacy_sent])
                     affected += max(0, cursor.rowcount)
                 def failure_params(item, guarded):
                     retry = item[5].isoformat() if len(item) > 5 and hasattr(item[5], "isoformat") else (item[5] if len(item) > 5 else now_text)
-                    values = (now_text, retry, item[4] or 'TELEGRAM_ERROR', now_text, *item[:3])
+                    detail = item[7] if len(item) > 7 else ""
+                    values = (now_text, retry, item[4] or 'TELEGRAM_ERROR',
+                              detail, now_text, *item[:3])
                     return values + ((item[6],) if guarded else ())
                 if guarded_failed:
-                    cursor = self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,status_detail=?,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=? AND status='pending' AND lease_until=?""",
                         [failure_params(item, True) for item in guarded_failed])
                     affected += max(0, cursor.rowcount)
                 if legacy_failed:
-                    cursor = self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,updated_at=?
+                    cursor = self.conn.executemany("""UPDATE deliveries SET status='failed',attempted_at=?,lease_until='',next_attempt_at=?,error_code=?,status_detail=?,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
                         [failure_params(item, False) for item in legacy_failed])
                     affected += max(0, cursor.rowcount)
@@ -913,7 +697,9 @@ class Database:
     def cancel_future_deliveries(self, chat_id, kinds=None, now=None):
         now_text = (now or datetime.now(timezone.utc)).isoformat()
         kinds = tuple(kinds or ())
-        query = "UPDATE deliveries SET status='cancelled',updated_at=? WHERE chat_id=? AND status IN ('scheduled','failed') AND scheduled_at>?"
+        query = ("UPDATE deliveries SET status='cancelled',"
+                 "status_detail='Cancelled by an explicit schedule update.',updated_at=? "
+                 "WHERE chat_id=? AND status IN ('scheduled','failed') AND scheduled_at>?")
         params = [now_text, chat_id, now_text]
         if kinds:
             query += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
@@ -933,7 +719,8 @@ class Database:
         try:
             with self.lock, self.conn:
                 affected = self.conn.execute(
-                """UPDATE deliveries SET status='cancelled',updated_at=?
+                """UPDATE deliveries SET status='cancelled',
+                status_detail='Cancelled because the Hijri calendar anchor changed.',updated_at=?
                 WHERE status IN ('scheduled','failed') AND scheduled_at>?
                   AND kind IN ('reminder','daily_hijri','islamic_new_day')""",
                     (now_text, now_text)).rowcount
@@ -951,7 +738,7 @@ class Database:
         with self.lock, self.conn:
             updated = self.conn.execute(
                 """UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
-                attempted_at=?,error_code=NULL
+                attempted_at=?
                 WHERE kind=? AND event_key=? AND chat_id=?
                 AND status IN ('scheduled','failed')""",
                 (now_text, kind, event, chat_id),
@@ -968,35 +755,40 @@ class Database:
             )
             return cursor.rowcount == 1
 
-    def update_delivery_status(self, kind, event, chat_id, status, error_code=None):
+    def update_delivery_status(
+        self, kind, event, chat_id, status, error_code=None, status_detail="",
+    ):
         now = self.now()
         with self.lock, self.conn:
             if status == "sent":
                 self.conn.execute(
                     """UPDATE deliveries SET status='sent',sent_at=?,attempted_at=?,
-                    error_code=NULL WHERE kind=? AND event_key=? AND chat_id=?""",
-                    (now, now, kind, event, chat_id),
+                    error_code=NULL,status_detail='',updated_at=?
+                    WHERE kind=? AND event_key=? AND chat_id=?""",
+                    (now, now, now, kind, event, chat_id),
                 )
             else:
                 self.conn.execute(
-                    """UPDATE deliveries SET status=?,attempted_at=?,error_code=?
+                    """UPDATE deliveries SET status=?,attempted_at=?,error_code=?,
+                    status_detail=?,updated_at=?
                     WHERE kind=? AND event_key=? AND chat_id=?""",
-                    (status, now, error_code, kind, event, chat_id),
+                    (status, now, error_code, status_detail, now, kind, event, chat_id),
                 )
 
-    def skip_scheduled_delivery(self, kind, event, chat_id):
+    def skip_scheduled_delivery(self, kind, event, chat_id, status_detail=""):
         with self.lock, self.conn:
             self.conn.execute(
-                """UPDATE deliveries SET status='skipped'
+                """UPDATE deliveries SET status='skipped',status_detail=?,updated_at=?
                 WHERE kind=? AND event_key=? AND chat_id=? AND status='scheduled'""",
-                (kind, event, chat_id),
+                (status_detail, self.now(), kind, event, chat_id),
             )
 
     def daily_delivery_records(self, start, end):
         with self.lock:
             rows = self.conn.execute(
                 """SELECT kind,event_key,chat_id,sent_at,scheduled_at,attempted_at,
-                status,attempt_count,error_code,recipient
+                status,attempt_count,error_code,status_detail,recipient,
+                next_attempt_at,updated_at
                 FROM deliveries
                 WHERE (scheduled_at>=? AND scheduled_at<?)
                    OR (scheduled_at='' AND
@@ -1059,34 +851,10 @@ class Database:
             self.conn.execute(
                 "DELETE FROM scheduler_locks WHERE name=? AND holder=?", (name, holder))
 
-    def claim_update(self, update_id):
-        with self.lock:
-            try:
-                with self.conn:
-                    self.conn.execute("INSERT INTO processed_updates(update_id,received_at) VALUES(?,?)",
-                                      (int(update_id), self.now()))
-                return True
-            except sqlite3.IntegrityError:
-                return False
 
-    def health_check(self):
-        with self.lock:
-            self.conn.execute("SELECT 1").fetchone()
-            return True
 
 
 def create_database(*, migrate=True):
-    provider = os.getenv("DATABASE_PROVIDER", "local").strip().lower()
-    app_env = os.getenv("APP_ENV", "development").strip().lower()
-    if provider == "cloudsync":
-        from cloudsync_database import CloudSyncDatabase
-        return CloudSyncDatabase()
-    if provider in {"postgres", "postgresql"}:
-        from postgres_database import PostgresDatabase
-        return PostgresDatabase(os.getenv("DATABASE_URL", "").strip(), migrate=migrate)
-    if provider != "local":
-        raise RuntimeError("Unsupported DATABASE_PROVIDER")
-    if app_env == "production":
-        raise RuntimeError("Local SQLite fallback is disabled in production")
-    path = os.getenv("DATABASE_PATH", str(Path(__file__).resolve().parent / "data" / "monitor.sqlite3"))
-    return Database(path)
+    from postgres_database import PostgresDatabase
+
+    return PostgresDatabase(os.getenv("DATABASE_URL", "").strip(), migrate=migrate)

@@ -27,7 +27,7 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       padding: 1rem; }
     .card strong { display: block; font-size: 1.6rem; }
     section { margin: 1rem 0; overflow-x: auto; }
-    table { border-collapse: collapse; min-width: 650px; width: 100%; }
+    table { border-collapse: collapse; min-width: 1040px; width: 100%; }
     th, td { border-bottom: 1px solid #e8ede9; padding: .65rem; text-align: left; }
     th { color: #45554b; font-size: .85rem; }
     .status { border-radius: 1rem; display: inline-block; padding: .15rem .55rem;
@@ -35,6 +35,7 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
     .status-sent { background: #e2f5e9; color: #176637; }
     .status-failed { background: #ffebeb; color: #9c2525; }
     .status-skipped { background: #fff3d8; color: #76520d; }
+    .status-cancelled { background: #e8ebf3; color: #39445f; }
     .state { padding: 1rem; text-align: center; }
     .error { color: #9c2525; } [hidden] { display: none !important; }
   </style>
@@ -53,16 +54,19 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       <h2>Upcoming</h2>
       <div id="upcoming-empty" class="state muted" hidden>No upcoming notifications today.</div>
       <table id="upcoming-table">
-        <thead><tr><th>Type</th><th>Scheduled</th><th>Recipient</th><th>Status</th></tr></thead>
+        <thead><tr><th>Type</th><th>Scheduled</th><th>Last activity</th>
+          <th>Recipient</th><th>Status</th><th>Attempts</th><th>Next retry (local)</th>
+          <th>Details / latest error</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
     <section>
-      <h2>Dispatch history</h2>
+      <h2>Delivery history</h2>
       <div id="history-empty" class="state muted" hidden>No notifications have been dispatched today.</div>
       <table id="history-table">
-        <thead><tr><th>Type</th><th>Scheduled</th><th>Dispatched</th>
-          <th>Recipient</th><th>Status</th></tr></thead>
+        <thead><tr><th>Type</th><th>Scheduled</th><th>Last activity</th>
+          <th>Recipient</th><th>Status</th><th>Attempts</th><th>Next retry (local)</th>
+          <th>Details / latest error</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
@@ -76,6 +80,7 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       ["pending", "Pending / upcoming"],
       ["failed", "Failed"],
       ["skipped", "Skipped"],
+      ["cancelled", "Cancelled"],
       ["intended_recipients", "Intended recipients"]
     ];
     function statusCell(value) {
@@ -84,27 +89,34 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       span.textContent = value === "pending" ? "In progress" : value;
       return span;
     }
-    function addRow(body, cells, status) {
+    function addRow(body, cells) {
       const row = body.insertRow();
       cells.forEach(value => {
         const cell = row.insertCell();
         if (value && value.nodeType) cell.appendChild(value);
-        else cell.textContent = value || "—";
+        else cell.textContent = value === null || value === undefined || value === ""
+          ? "—" : String(value);
       });
-      if (status) row.cells[row.cells.length - 1].appendChild(statusCell(status));
     }
-    function fillRows(tableId, emptyId, rows, history) {
+    function fillRows(tableId, emptyId, rows) {
       const table = document.getElementById(tableId);
       const body = table.tBodies[0];
       body.replaceChildren();
       document.getElementById(emptyId).hidden = rows.length !== 0;
       table.hidden = rows.length === 0;
       rows.forEach(item => {
-        const cells = history
-          ? [item.type, item.scheduled_time, item.dispatch_time,
-             item.recipient, null]
-          : [item.type, item.scheduled_time, item.recipient, null];
-        addRow(body, cells, item.status);
+        const details = [item.error_code, item.status_detail]
+          .filter(Boolean).join(": ");
+        addRow(body, [
+          item.type,
+          item.scheduled_time,
+          item.last_activity_time,
+          item.recipient,
+          statusCell(item.status),
+          item.attempts,
+          item.next_attempt_time,
+          details
+        ]);
       });
     }
     async function refresh() {
@@ -138,8 +150,8 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
         rateLabel.textContent = "Successful dispatch rate";
         rate.append(rateValue, rateLabel);
         cards.appendChild(rate);
-        fillRows("upcoming-table", "upcoming-empty", report.upcoming, false);
-        fillRows("history-table", "history-empty", report.history, true);
+        fillRows("upcoming-table", "upcoming-empty", report.upcoming);
+        fillRows("history-table", "history-empty", report.history);
         document.getElementById("updated").textContent =
           "Updated " + new Date(report.updated_at).toLocaleTimeString();
         document.getElementById("dashboard").hidden = false;

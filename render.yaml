@@ -8,8 +8,6 @@ services:
     envVars:
       - key: APP_ENV
         value: production
-      - key: DATABASE_PROVIDER
-        value: postgres
       - key: PORT
         value: 10000
       - key: DATABASE_URL

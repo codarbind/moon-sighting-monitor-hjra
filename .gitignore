@@ -16,8 +16,6 @@ venv/
 env/
 
 # Local databases and generated data
-data/*.sqlite
-data/*.sqlite3
 data/*.db
 data/latest_result.json
 
