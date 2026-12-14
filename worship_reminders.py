@@ -45,7 +45,10 @@ REMINDER_CUTOFFS = {"tabaraka": "tahajjud_plan"}
 def message(reminder_id: str, default: str) -> str:
     """Allow deployment-specific wording without changing application code."""
     key = "WORSHIP_REMINDER_" + reminder_id.upper() + "_MESSAGE"
-    return os.getenv(key, default).replace("\\n", "\n")
+    configured = os.getenv(key)
+    if configured is None or not configured.strip():
+        return default
+    return configured.replace("\\n", "\n")
 
 
 def scheduled_reminders(local_date, timezone_info=None):

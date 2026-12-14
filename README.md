@@ -76,7 +76,8 @@ behind HTTPS and do not reuse the Telegram webhook secret.
 Bot messages use Telegram HTML parse mode. Plain text is escaped before sending,
 and heading lines are bolded to keep dynamic content safe and readable.
 
-Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. The browser notification dashboard is at `/admin/reminders`. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
+Administrators only: `/admin_help` (or `/admin_manual`) displays the administrator manual; `/admin_status`, `/admin_monitor_on`, `/admin_monitor_off`, `/admin_fetch`, `/admin_test`, `/admin_test REMINDER_ID`, `/admin_date`, `/admin_calendarhistory`, and the calendar correction commands are also available. `/admin_test REMINDER_ID` sends a configured reminder immediately using a unique test delivery ID, so it can be repeated at any time without consuming the scheduled occurrence. Use IDs such as `duha_early`; invalid IDs return the available list. The browser notification dashboard is at `/admin/reminders`. Calendar corrections are prepared as pending actions and require `/admin_confirm` or can be discarded with `/admin_cancel`.
+The authenticated dashboard shows each notification's stored JSON payload for both upcoming deliveries and delivery history.
 
 It starts checking after 22:00 Africa/Lagos on Hijri day 29. Admin monitoring does not bypass the day-29 restriction. White Days reminders run on anchor-derived Hijri days 13 and 14. PostgreSQL delivery keys prevent duplicates after restarts.
 

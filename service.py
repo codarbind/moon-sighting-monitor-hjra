@@ -18,7 +18,7 @@ from moon_verifier import verify_tweet
 from moon_months import get_next_month
 from storage import create_database
 from telegram_api import Telegram
-from worship_reminders import REMINDERS, due_reminders, scheduled_reminders
+from worship_reminders import REMINDERS, due_reminders, message, scheduled_reminders
 
 LAGOS = ZoneInfo("Africa/Lagos")
 LOG = logging.getLogger(__name__)
@@ -67,7 +67,8 @@ class MonitorService:
             }])
             reply_markup = {"inline_keyboard": rows}
         if not self.db.claim_delivery(
-                kind, event, chat, scheduled_at=scheduled_at, recipient=recipient):
+                kind, event, chat, scheduled_at=scheduled_at, recipient=recipient,
+                payload=json.dumps({"text": text, "reply_markup": reply_markup})):
             return False
         try:
             if reply_markup is None:
@@ -285,13 +286,15 @@ class MonitorService:
         scheduled_rows = []
         current_utc = now.astimezone(timezone.utc)
 
-        def schedule(kind, event, user, scheduled_local, expires_after):
+        def schedule(kind, event, user, scheduled_local, expires_after,
+                     text, reply_markup=None):
             scheduled_utc = scheduled_local.astimezone(timezone.utc)
             if not start_utc <= scheduled_utc < end_utc:
                 return
             scheduled_rows.append((
                 kind, event, user["chat_id"], scheduled_utc.isoformat(),
-                self._dashboard_recipient(user)))
+                self._dashboard_recipient(user),
+                json.dumps({"text": text, "reply_markup": reply_markup})))
             if current_utc <= scheduled_utc + expires_after:
                 active.add((kind, event, user["chat_id"]))
 
@@ -355,7 +358,7 @@ class MonitorService:
         for user in users:
             user_timezone = self._user_timezone(user)
             for local_date in local_dates:
-                for reminder_id, category, scheduled_local, _ in scheduled_reminders(
+                for reminder_id, category, scheduled_local, text in scheduled_reminders(
                         local_date, user_timezone):
                     if category == "daily_hijri":
                         if not user["daily_hijri"]:
@@ -370,12 +373,27 @@ class MonitorService:
                             continue
                         event = f"{current['today']}:{user_timezone.key}"
                         kind = "islamic_new_day"
+                        gregorian = date.fromisoformat(current["today"])
+                        text = (
+                            "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\n"
+                            "A new Islamic day has begun after Maghrib.\n\n"
+                            f"Islamic Date: {current['day']} {current['month']} "
+                            f"{current['year']} AH\n"
+                            f"Gregorian: {gregorian:%A, %d %B %Y}\n"
+                            f"Calendar Status: {current['status'].title()}"
+                        )
                     else:
                         event = f"{reminder_id}:{local_date.isoformat()}:{user_timezone.key}"
                         kind = "worship_reminder"
+                    reply_markup = None
+                    if reminder_id in CONFIRMABLE_REMINDERS:
+                        reply_markup = {"inline_keyboard": [[{
+                            "text": "I've done it",
+                            "callback_data": f"done:{reminder_id}:{local_date.isoformat()}",
+                        }]]}
                     schedule(
                         kind, event, user, scheduled_local,
-                        timedelta(seconds=grace_seconds))
+                        timedelta(seconds=grace_seconds), text, reply_markup)
 
         for local_date in local_dates:
             lagos_midnight = datetime.combine(
@@ -389,9 +407,18 @@ class MonitorService:
                 for user in users:
                     selected_days = user["reminder_days"].split(",")
                     if user["fasting_reminders"] and str(day) in selected_days:
+                        text = (
+                            "Assalamu Alaikum.\n\nThe White Days fasting period is here.\n"
+                            "Tomorrow is the 14th of the Hijri month, followed by the 15th.\n"
+                            "May Allah accept your fasting and worship."
+                            if day == 13 else
+                            "Assalamu Alaikum.\n\nTomorrow is the 15th of the Hijri month, "
+                            "the final White Day.\nYou may fast tomorrow if you wish.\n"
+                            "May Allah accept your fasting and worship."
+                        )
                         schedule(
                             "reminder", event, user, white_days_at,
-                            timedelta(days=1))
+                            timedelta(days=1), text)
 
             broadcast_hour = int(os.getenv("DAILY_HIJRI_HOUR", "6"))
             broadcast_at = lagos_midnight.replace(hour=broadcast_hour)
@@ -399,9 +426,18 @@ class MonitorService:
                 if self.calendar.current(broadcast_at, LAGOS):
                     for user in users:
                         if user["daily_hijri"]:
+                            text = (
+                                "Assalamu Alaikum wa Rahmatullahi wa Barakatuh.\n\n"
+                                "Today's Islamic Date\n\n"
+                                f"{current['day']} {current['month']} "
+                                f"{current['year']} AH\n"
+                                f"{broadcast_at:%A, %d %B %Y}\n\n"
+                                f"Calendar Status: {current['status'].title()}\n"
+                                "May Allah bless your day."
+                            )
                             schedule(
                                 "daily_hijri", local_date.isoformat(), user, broadcast_at,
-                                timedelta(hours=1))
+                                timedelta(hours=1), text)
 
         self.db.schedule_deliveries(scheduled_rows)
         for row in self.db.daily_delivery_records(
@@ -471,6 +507,7 @@ class MonitorService:
                 "recipient": row["recipient"] or f"Chat {row['chat_id']}",
                 "status": row["status"],
                 "attempts": row["attempt_count"],
+                "payload": row["payload"] or "",
                 "error_code": row["error_code"],
                 "status_detail": row["status_detail"] or {
                     "scheduled": "Waiting for its scheduled time.",
@@ -1646,7 +1683,10 @@ class MonitorService:
             "/admin_monitor_on\n"
             "/admin_monitor_off\n"
             "/admin_fetch\n"
-            "/admin_test\n\n"
+            "/admin_test (or /admin_test REMINDER_ID)\n\n"
+            "Use /admin_test REMINDER_ID to send any configured reminder now. "
+            "Each test is independent and can be repeated.\n"
+            f"Available IDs: {', '.join(item[0] for item in REMINDERS)}\n\n"
             "CALENDAR\n"
             "/admin_date or /admin_calendarstatus\n"
             "/admin_monthend (view pending month-end review)\n"
@@ -2025,7 +2065,23 @@ class MonitorService:
                               message="Administrator requested candidate re-verification.")
             return f"Re-verification requested for candidate {post_id}. Use /admin_initstatus for progress."
         if cmd == "/admin_test":
-            self.telegram.send(chat, "Test message: Telegram delivery works.")
+            args = raw.split(maxsplit=1)
+            if len(args) == 1:
+                self.telegram.send(chat, "Test message: Telegram delivery works.")
+                return None
+            reminder_id = args[1].strip().lower()
+            reminder = next(
+                (item for item in REMINDERS if item[0] == reminder_id), None)
+            if reminder is None:
+                available = ", ".join(item[0] for item in REMINDERS)
+                return f"Unknown reminder ID. Choose one of: {available}"
+            _, _, _, _, default_message = reminder
+            event = f"test:{reminder_id}:{uuid.uuid4().hex}"
+            if not self._send_once(
+                    "worship_reminder", event, chat,
+                    message(reminder_id, default_message),
+                    recipient=f"Test delivery to chat {chat}"):
+                return "Test reminder delivery failed; check the reminders dashboard."
             return None
 
         if cmd == "/admin_calendarhistory":

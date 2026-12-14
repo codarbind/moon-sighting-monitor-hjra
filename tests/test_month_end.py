@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from service import MonitorService
 from postgres_test_support import new_test_database
-from worship_reminders import scheduled_reminders
+from worship_reminders import REMINDERS, message, scheduled_reminders
 
 
 LAGOS = ZoneInfo("Africa/Lagos")
@@ -60,4 +60,13 @@ class MonthEndTests(unittest.TestCase):
             self.assertIn("https://quran.com/2", baqarah[0][3])
         next_occurrences = list(scheduled_reminders(datetime(2026, 12, 10).date(), LAGOS))
         self.assertFalse(any(item[0] == "baqarah" for item in next_occurrences))
+
+
+class WorshipReminderConfigTests(unittest.TestCase):
+    def test_empty_reminder_message_override_uses_default_text(self):
+        default = next(
+            text for reminder_id, _, _, _, text in REMINDERS
+            if reminder_id == "duha_early")
+        with patch.dict(os.environ, {"WORSHIP_REMINDER_DUHA_EARLY_MESSAGE": ""}):
+            self.assertEqual(default, message("duha_early", default))
 

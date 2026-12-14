@@ -38,6 +38,8 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
     .status-cancelled { background: #e8ebf3; color: #39445f; }
     .state { padding: 1rem; text-align: center; }
     .error { color: #9c2525; } [hidden] { display: none !important; }
+    pre.payload { max-width: 34rem; max-height: 18rem; overflow: auto;
+      white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
   </style>
 </head>
 <body>
@@ -56,7 +58,7 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       <table id="upcoming-table">
         <thead><tr><th>Type</th><th>Scheduled</th><th>Last activity</th>
           <th>Recipient</th><th>Status</th><th>Attempts</th><th>Next retry (local)</th>
-          <th>Details / latest error</th></tr></thead>
+          <th>Details / latest error</th><th>Stored payload (JSON)</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
@@ -66,7 +68,7 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       <table id="history-table">
         <thead><tr><th>Type</th><th>Scheduled</th><th>Last activity</th>
           <th>Recipient</th><th>Status</th><th>Attempts</th><th>Next retry (local)</th>
-          <th>Details / latest error</th></tr></thead>
+          <th>Details / latest error</th><th>Stored payload (JSON)</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
@@ -88,6 +90,16 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       span.className = "status status-" + value;
       span.textContent = value === "pending" ? "In progress" : value;
       return span;
+    }
+    function payloadCell(value) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Inspect";
+      const payload = document.createElement("pre");
+      payload.className = "payload";
+      payload.textContent = value || "[EMPTY PAYLOAD]";
+      details.append(summary, payload);
+      return details;
     }
     function addRow(body, cells) {
       const row = body.insertRow();
@@ -115,7 +127,8 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
           statusCell(item.status),
           item.attempts,
           item.next_attempt_time,
-          details
+          details,
+          payloadCell(item.payload)
         ]);
       });
     }

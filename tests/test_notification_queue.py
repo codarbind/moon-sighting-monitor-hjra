@@ -155,6 +155,82 @@ class NotificationQueueTests(unittest.TestCase):
             (sent_time.isoformat(), "sent", '{"text":"hello"}'),
             tuple(sent_row[key] for key in ("scheduled_at", "status", "payload")))
 
+    def test_schedule_reconciliation_refreshes_failed_payload_without_resetting_retry(self):
+        now = datetime.now(timezone.utc)
+        scheduled_at = now - timedelta(minutes=1)
+        self._schedule("failed-payload", scheduled_at)
+        claimed = self.db.claim_due_deliveries(now=now)[0]
+        retry_at = now + timedelta(minutes=2)
+        detail = "ValueError: invalid notification payload"
+        self.db.complete_deliveries([(
+            claimed["kind"], claimed["event_key"], claimed["chat_id"], False,
+            "TELEGRAM_ERROR", retry_at, claimed["lease_until"], detail,
+        )], now=now)
+
+        self.db.schedule_deliveries([(
+            "queued", "failed-payload", 7, scheduled_at.isoformat(), "Chat 7",
+            '{"text":"Duha reminder"}',
+        )])
+
+        row = self.db.conn.execute(
+            "SELECT status,attempt_count,next_attempt_at,status_detail,payload "
+            "FROM deliveries WHERE event_key='failed-payload'"
+        ).fetchone()
+        self.assertEqual(
+            ("failed", 1, retry_at.isoformat(), detail, '{"text":"Duha reminder"}'),
+            tuple(row[key] for key in (
+                "status", "attempt_count", "next_attempt_at", "status_detail", "payload")))
+
+    def test_changed_worship_reminder_time_reconsiders_sent_and_failed_occurrences(self):
+        now = datetime.now(timezone.utc)
+        original_time = now - timedelta(minutes=1)
+        retry_at = now + timedelta(hours=1)
+        event_keys = ("duha_early:2026-12-14:Africa/Lagos",
+                      "duha_late:2026-12-14:Africa/Lagos")
+        self.db.schedule_deliveries([
+            ("worship_reminder", event_key, 7, original_time.isoformat(),
+             "Chat 7", '{"text":"reminder"}')
+            for event_key in event_keys
+        ])
+        claimed = self.db.claim_due_deliveries(now=now)
+        outcomes = [
+            (row["kind"], row["event_key"], row["chat_id"], success,
+             None if success else "TELEGRAM_ERROR",
+             None if success else retry_at, row["lease_until"],
+             "" if success else "temporary failure")
+            for row, success in zip(claimed, (True, False))
+        ]
+        self.db.complete_deliveries(outcomes, now=now)
+
+        new_time = now + timedelta(minutes=5)
+        self.db.schedule_deliveries([
+            ("worship_reminder", event_key, 7, new_time.isoformat(),
+             "Chat 7", '{"text":"reminder"}')
+            for event_key in event_keys
+        ])
+
+        rows = self.db.conn.execute(
+            "SELECT status,attempt_count,scheduled_at,sent_at,attempted_at,"
+            "next_attempt_at,error_code,status_detail FROM deliveries "
+            "WHERE kind='worship_reminder' ORDER BY event_key"
+        ).fetchall()
+        self.assertEqual(2, len(rows))
+        for row in rows:
+            self.assertEqual("scheduled", row["status"])
+            self.assertEqual(0, row["attempt_count"])
+            self.assertEqual(new_time.isoformat(), row["scheduled_at"])
+            self.assertEqual("", row["sent_at"])
+            self.assertEqual("", row["attempted_at"])
+            self.assertEqual("", row["next_attempt_at"])
+            self.assertIsNone(row["error_code"])
+            self.assertEqual("", row["status_detail"])
+
+        self.assertEqual(
+            [], self.db.claim_due_deliveries(
+                now=new_time - timedelta(seconds=1)))
+        due = self.db.claim_due_deliveries(now=new_time)
+        self.assertCountEqual(event_keys, [row["event_key"] for row in due])
+
     def test_dispatcher_only_claims_queue_and_never_reads_subscribers(self):
         self._schedule("dispatch")
         service = MonitorService(db=self.db, recover_calendar=False)

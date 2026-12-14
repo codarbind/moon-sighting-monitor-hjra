@@ -517,7 +517,11 @@ class Database:
                     prior = existing.get(row[:3])
                     if prior is None:
                         summary["inserted"] += 1
-                    elif prior["status"] in ("cancelled", "skipped"):
+                    elif prior["status"] in ("cancelled", "skipped") or (
+                            prior["status"] == "failed" and prior["payload"] != row[5]) or (
+                            row[0] == "worship_reminder"
+                            and prior["status"] in ("sent", "failed")
+                            and prior["scheduled_at"] != row[3]):
                         summary["updated"] += 1
                     elif prior["status"] == "scheduled" and (
                             prior["scheduled_at"], prior["recipient"], prior["payload"]
@@ -525,22 +529,50 @@ class Database:
                         summary["updated"] += 1
                     else:
                         summary["unchanged"] += 1
+                rescheduled_worship = (
+                    "deliveries.kind='worship_reminder' "
+                    "AND deliveries.status IN ('sent','failed') "
+                    "AND deliveries.scheduled_at<>excluded.scheduled_at"
+                )
                 self.conn.executemany(
-                    """INSERT INTO deliveries
+                    f"""INSERT INTO deliveries
                     (kind,event_key,chat_id,scheduled_at,status,attempt_count,recipient,payload,created_at,updated_at)
                     VALUES(?,?,?,?,'scheduled',0,?,?,?,?)
                     ON CONFLICT(kind,event_key,chat_id) DO UPDATE SET
                         scheduled_at=excluded.scheduled_at,
                         recipient=excluded.recipient,
                         payload=excluded.payload,
+                        attempt_count=CASE WHEN {rescheduled_worship}
+                            THEN 0 ELSE deliveries.attempt_count END,
+                        sent_at=CASE WHEN {rescheduled_worship}
+                            THEN '' ELSE deliveries.sent_at END,
+                        attempted_at=CASE WHEN {rescheduled_worship}
+                            THEN '' ELSE deliveries.attempted_at END,
+                        lease_until=CASE WHEN {rescheduled_worship}
+                            THEN '' ELSE deliveries.lease_until END,
+                        next_attempt_at=CASE WHEN {rescheduled_worship}
+                            THEN '' ELSE deliveries.next_attempt_at END,
+                        error_code=CASE WHEN {rescheduled_worship}
+                            THEN NULL ELSE deliveries.error_code END,
                         updated_at=excluded.updated_at,
-                        status='scheduled',
-                        status_detail=''
+                        status=CASE
+                            WHEN deliveries.status IN ('cancelled','skipped')
+                                OR {rescheduled_worship} THEN 'scheduled'
+                            ELSE deliveries.status
+                        END,
+                        status_detail=CASE
+                            WHEN deliveries.status IN ('cancelled','skipped')
+                                OR {rescheduled_worship} THEN ''
+                            ELSE deliveries.status_detail
+                        END
                     WHERE deliveries.status IN ('cancelled','skipped')
                        OR (deliveries.status='scheduled' AND (
                            deliveries.scheduled_at<>excluded.scheduled_at
                            OR deliveries.recipient<>excluded.recipient
-                           OR deliveries.payload<>excluded.payload))""",
+                           OR deliveries.payload<>excluded.payload))
+                       OR (deliveries.status='failed'
+                           AND deliveries.payload<>excluded.payload)
+                       OR ({rescheduled_worship})""",
                     [row + (now, now) for row in rows],
                 )
         except Exception:
@@ -732,26 +764,29 @@ class Database:
                     "empty" if not affected else "succeeded", affected, round((time.monotonic() - started) * 1000))
         return affected
 
-    def claim_delivery(self, kind, event, chat_id, scheduled_at=None, recipient=""):
+    def claim_delivery(
+        self, kind, event, chat_id, scheduled_at=None, recipient="", payload=None,
+    ):
         now = datetime.now(timezone.utc)
         now_text = now.isoformat()
         with self.lock, self.conn:
             updated = self.conn.execute(
                 """UPDATE deliveries SET status='pending',attempt_count=attempt_count+1,
-                attempted_at=?
+                attempted_at=?,payload=CASE WHEN ? IS NULL THEN payload ELSE ? END
                 WHERE kind=? AND event_key=? AND chat_id=?
                 AND status IN ('scheduled','failed')""",
-                (now_text, kind, event, chat_id),
+                (now_text, payload, payload, kind, event, chat_id),
             )
             if updated.rowcount:
                 return True
             cursor = self.conn.execute(
                 """INSERT INTO deliveries
                 (kind,event_key,chat_id,sent_at,scheduled_at,attempted_at,status,
-                attempt_count,recipient)
-                VALUES(?,?,?,'',?,?,'pending',1,?)
+                attempt_count,recipient,payload)
+                VALUES(?,?,?,'',?,?,'pending',1,?,?)
                 ON CONFLICT(kind,event_key,chat_id) DO NOTHING""",
-                (kind, event, chat_id, scheduled_at or "", now_text, recipient),
+                (kind, event, chat_id, scheduled_at or "", now_text, recipient,
+                 payload or ""),
             )
             return cursor.rowcount == 1
 
@@ -787,7 +822,7 @@ class Database:
         with self.lock:
             rows = self.conn.execute(
                 """SELECT kind,event_key,chat_id,sent_at,scheduled_at,attempted_at,
-                status,attempt_count,error_code,status_detail,recipient,
+                status,attempt_count,error_code,status_detail,recipient,payload,
                 next_attempt_at,updated_at
                 FROM deliveries
                 WHERE (scheduled_at>=? AND scheduled_at<?)

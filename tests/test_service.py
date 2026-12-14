@@ -19,7 +19,7 @@ from postgres_database import _PostgresConnection
 from telegram_api import Telegram
 from worship_reminders import due_reminders
 from scheduler import run_all, run_job
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from http.server import BaseHTTPRequestHandler
 
 class Tests(unittest.TestCase):
@@ -450,6 +450,12 @@ class Tests(unittest.TestCase):
    report=service.daily_notification_report(now)
    subh=next(row for row in report["upcoming"] if row["type"]=="Subh")
    self.assertEqual(subh["scheduled_time"],"11:40:00")
+   subh_payload=json.loads(subh["payload"])
+   self.assertIn("Subh (Fajr) reminder",subh_payload["text"])
+   for delivery in report["upcoming"]:
+    payload=json.loads(delivery["payload"])
+    self.assertIsInstance(payload.get("text"),str)
+    self.assertTrue(payload["text"])
    self.assertEqual(report["date"],"2026-12-07")
    self.assertEqual(report["timezone"],"Africa/Lagos")
    with patch.object(service.telegram,"send",return_value={"ok":True}):
@@ -469,6 +475,7 @@ class Tests(unittest.TestCase):
    failed_delivery=next(row for row in report["history"] if row["status"]=="failed")
    self.assertEqual("TELEGRAM_ERROR",failed_delivery["error_code"])
    self.assertIn("RuntimeError: network",failed_delivery["status_detail"])
+   self.assertEqual("Zuhr",json.loads(failed_delivery["payload"])["text"])
    statuses={row["status"] for row in report["history"]}
    self.assertTrue({"sent","failed","skipped"}.issubset(statuses))
 
@@ -703,6 +710,7 @@ class Tests(unittest.TestCase):
      self.assertIn(b"Upcoming",dashboard)
      self.assertIn(b"Details / latest error",dashboard)
      self.assertIn(b"Next retry",dashboard)
+     self.assertIn(b"Stored payload (JSON)",dashboard)
     request=urllib.request.Request(
      f"{base}/admin/api/reminders/today",
      headers={"Authorization":f"Basic {credentials}"})
@@ -714,4 +722,53 @@ class Tests(unittest.TestCase):
     server.shutdown()
     thread.join(timeout=2)
     server.server_close()
+
+
+class ReminderDeliveryCommandTests(unittest.TestCase):
+ def test_admin_can_repeat_a_reminder_test_without_reusing_delivery_key(self):
+  class RecordingDatabase:
+   def __init__(self):
+    self.delivery_keys=set()
+    self.claims=[]
+   def claim_delivery(self,kind,event,chat,scheduled_at=None,recipient="",payload=None):
+    del scheduled_at,recipient,payload
+    key=(kind,event,chat)
+    if key in self.delivery_keys:
+     return False
+    self.delivery_keys.add(key)
+    self.claims.append(key)
+    return True
+   def update_delivery_status(self,*args,**kwargs):
+    del args,kwargs
+   def log_event(self,*args,**kwargs):
+    del args,kwargs
+
+  service=MonitorService.__new__(MonitorService)
+  service.db=RecordingDatabase()
+  service.telegram=Mock()
+
+  with patch.dict(os.environ,{"WORSHIP_REMINDER_DUHA_EARLY_MESSAGE":""}):
+   self.assertIsNone(service.command(10,"/admin_test duha_early",True))
+   self.assertIsNone(service.command(10,"/admin_test duha_early",True))
+
+  first, second = service.db.claims
+  self.assertNotEqual(first,second)
+  self.assertTrue(first[1].startswith("test:duha_early:"))
+  self.assertTrue(second[1].startswith("test:duha_early:"))
+  calls=service.telegram.send.call_args_list
+  self.assertEqual(len(calls),2)
+  for call in calls:
+   self.assertEqual(call.args[0],10)
+   self.assertIn("Solatul Duha reminder",call.args[1])
+   self.assertEqual(
+    call.args[2]["inline_keyboard"][-1][0]["callback_data"],"quran_read")
+
+ def test_non_admin_cannot_run_a_reminder_delivery_test(self):
+  service=MonitorService.__new__(MonitorService)
+  service._send_once=Mock()
+
+  self.assertIsNone(service.command(10,"/admin_test duha_early",False))
+  service._send_once.assert_not_called()
+
+
 if __name__=="__main__":unittest.main()
