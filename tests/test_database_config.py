@@ -21,3 +21,11 @@ class DatabaseConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {"DATABASE_URL": ""}):
             with self.assertRaisesRegex(RuntimeError, "DATABASE_URL is required for PostgreSQL"):
                 main.validate_config(args)
+
+    def test_startup_requires_redis_connection_url(self):
+        args = SimpleNamespace(once=True, set_anchor=None)
+        with patch.dict(os.environ, {
+                "DATABASE_URL": "postgresql://user:password@localhost/moon_monitor_test",
+                "REDIS_URL": ""}):
+            with self.assertRaisesRegex(RuntimeError, "REDIS_URL is required"):
+                main.validate_config(args)

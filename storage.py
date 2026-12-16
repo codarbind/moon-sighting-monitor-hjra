@@ -1,20 +1,21 @@
 """Shared PostgreSQL persistence operations."""
 from __future__ import annotations
 
-import os
+import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 
 
 logger = logging.getLogger(__name__)
+_CACHE_MISS = object()
 
 
 class Database:
 
-    # State is read on virtually every scheduler tick and command.  Most keys
-    # are configuration/anchor values and are safe to retain until this process
-    # changes them.  Coordination keys get a short, deliberately separate TTL.
+    # State is read on virtually every scheduler tick and command. Coordination
+    # keys get a short, deliberately separate TTL in the shared Redis cache.
     _VOLATILE_STATE_KEYS = {
         "monitoring",
         "telegram_offset",
@@ -24,8 +25,18 @@ class Database:
     _VOLATILE_STATE_PREFIXES = ("declaration_rss:", "pending_admin_action:")
 
     def _init_state_cache(self):
-        """Initialise only local structures; never pre-load the state table."""
-        self._state_cache = {}
+        """Initialise the shared cache without pre-loading the state table."""
+        self._state_cache_redis = None
+        redis_url = os.getenv("REDIS_URL", "").strip()
+        if redis_url:
+            try:
+                from redis import Redis
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Redis state caching requires redis; run pip install -r requirements.txt"
+                ) from exc
+            self._state_cache_redis = Redis.from_url(
+                redis_url, decode_responses=True)
         # Process-local invalidation for the dashboard schedule projection.
         # Durable delivery idempotency does not depend on this counter.
         self._schedule_revision = 0
@@ -38,6 +49,12 @@ class Database:
             "fresh_reads": 0,
         }
         try:
+            self._state_cache_ttl = max(
+                0.0, float(os.getenv("STATE_CACHE_TTL_SECONDS", "300")))
+        except ValueError:
+            self._state_cache_ttl = 300.0
+            logger.warning("Invalid STATE_CACHE_TTL_SECONDS; using 300 seconds")
+        try:
             self._volatile_state_ttl = max(
                 0.0, float(os.getenv("STATE_CACHE_VOLATILE_TTL_SECONDS", "5")))
         except ValueError:
@@ -47,12 +64,35 @@ class Database:
     def _state_ttl(self, key):
         if key in self._VOLATILE_STATE_KEYS or key.startswith(self._VOLATILE_STATE_PREFIXES):
             return self._volatile_state_ttl
-        return None
+        return self._state_cache_ttl
 
     def _cache_state(self, key, value):
+        if self._state_cache_redis is None:
+            return
         ttl = self._state_ttl(key)
-        expires_at = None if ttl is None else time.monotonic() + ttl
-        self._state_cache[key] = (value, expires_at)
+        cache_key = self._state_cache_key(key)
+        encoded = json.dumps(value)
+        if ttl > 0:
+            self._state_cache_redis.set(
+                cache_key, encoded, px=max(1, round(ttl * 1000)))
+
+    @staticmethod
+    def _state_cache_key(key):
+        return f"moon-sighting-monitor:state:{key}"
+
+    def _cached_state(self, key):
+        if self._state_cache_redis is None:
+            return _CACHE_MISS
+        ttl = self._state_ttl(key)
+        if ttl == 0:
+            return _CACHE_MISS
+        value = self._state_cache_redis.get(self._state_cache_key(key))
+        return _CACHE_MISS if value is None else json.loads(value)
+
+    def _delete_cached_state(self, key):
+        if self._state_cache_redis is None:
+            return 0
+        return self._state_cache_redis.delete(self._state_cache_key(key))
 
     def state_cache_stats(self):
         """Return local state-cache counters without querying the database."""
@@ -79,9 +119,12 @@ class Database:
                     self.conn.execute(
                         "INSERT INTO state VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                         (k, v, self.now()))
-                # Only expose the new value after the transaction has committed,
-                # while still excluding readers from an old-cache/new-DB gap.
-                self._cache_state(k, v)
+                try:
+                    self._cache_state(k, v)
+                except Exception as exc:
+                    logger.warning(
+                        "storage.state.cache.write.failed key=%s error_type=%s",
+                        k, type(exc).__name__)
             logger.info("storage.state.write.succeeded key=%s destination=database duration_ms=%d",
                         k, round((time.monotonic() - started) * 1000))
         except Exception:
@@ -90,12 +133,11 @@ class Database:
             raise
 
     def get_state(self, k, *, fresh=False):
-        """Return a state value, optionally bypassing the process-local cache.
+        """Return a state value, optionally bypassing the shared Redis cache.
 
         ``fresh=True`` is for correctness-sensitive coordination reads.  It
-        always queries the database and refreshes the local entry after a
-        successful query; a database error is propagated and leaves the old
-        entry untouched.
+        always queries the database and refreshes Redis after a successful
+        query. Redis failures fall back to PostgreSQL; database errors propagate.
         """
         started = time.monotonic()
         try:
@@ -104,23 +146,31 @@ class Database:
                 if fresh:
                     self._state_cache_stats["fresh_reads"] += 1
                 else:
-                    cached = self._state_cache.get(k)
-                    if cached is not None:
-                        value, expires_at = cached
-                        if expires_at is None or time.monotonic() < expires_at:
-                            self._state_cache_stats["hits"] += 1
-                            logger.info("storage.state.read.succeeded key=%s source=memory_cache cache_hit=true found=%s duration_ms=%d",
-                                        k, value is not None, round((time.monotonic() - started) * 1000))
-                            return value
-                        del self._state_cache[k]
+                    try:
+                        cached = self._cached_state(k)
+                    except Exception as exc:
+                        cached = _CACHE_MISS
+                        logger.warning(
+                            "storage.state.cache.read.failed key=%s error_type=%s; falling back to PostgreSQL",
+                            k, type(exc).__name__)
+                    if cached is not _CACHE_MISS:
+                        self._state_cache_stats["hits"] += 1
+                        logger.info("storage.state.read.succeeded key=%s source=redis_cache cache_hit=true found=%s duration_ms=%d",
+                                    k, cached is not None, round((time.monotonic() - started) * 1000))
+                        return cached
                 self._state_cache_stats["misses"] += 1
                 self._state_cache_stats["queries"] += 1
-                logger.info("storage.state.read.cache_miss key=%s source=memory_cache fresh=%s database_fallback=true",
+                logger.info("storage.state.read.cache_miss key=%s source=redis_cache fresh=%s database_fallback=true",
                             k, fresh)
                 row = self.conn.execute("SELECT value FROM state WHERE key=?", (k,)).fetchone()
                 value = row["value"] if row else None
                 # Cache None too: absent keys are often checked on every tick.
-                self._cache_state(k, value)
+                try:
+                    self._cache_state(k, value)
+                except Exception as exc:
+                    logger.warning(
+                        "storage.state.cache.write.failed key=%s error_type=%s",
+                        k, type(exc).__name__)
                 logger.info("storage.state.read.succeeded key=%s source=database cache_hit=false found=%s duration_ms=%d",
                             k, value is not None, round((time.monotonic() - started) * 1000))
                 return value
@@ -130,17 +180,22 @@ class Database:
             raise
 
     def delete_state(self, k):
-        """Delete a state key and invalidate its local cached value."""
+        """Delete a state key and invalidate its Redis cached value."""
         started = time.monotonic()
         logger.info("storage.state.delete.started key=%s", k)
         try:
             with self.lock:
                 with self.conn:
                     affected = self.conn.execute("DELETE FROM state WHERE key=?", (k,)).rowcount
-                invalidated = int(k in self._state_cache)
-                self._state_cache.pop(k, None)
+                try:
+                    invalidated = self._delete_cached_state(k)
+                except Exception as exc:
+                    invalidated = 0
+                    logger.warning(
+                        "storage.state.cache.delete.failed key=%s error_type=%s",
+                        k, type(exc).__name__)
                 self._state_cache_stats["invalidations"] += invalidated
-            logger.info("storage.state.delete.succeeded key=%s affected_rows=%d cache_invalidated=%d duration_ms=%d",
+            logger.info("storage.state.delete.succeeded key=%s affected_rows=%d redis_cache_invalidated=%d duration_ms=%d",
                         k, affected, invalidated, round((time.monotonic() - started) * 1000))
         except Exception:
             logger.exception("storage.state.delete.failed key=%s duration_ms=%d", k,
@@ -148,16 +203,27 @@ class Database:
             raise
 
     def invalidate_state_cache(self, k=None):
-        """Discard one key (or all keys) after an external state update."""
+        """Discard one key (or all app state keys) after an external update."""
         try:
             with self.lock:
+                if self._state_cache_redis is None:
+                    invalidated = 0
+                    scope = "all" if k is None else "key"
+                    self._state_cache_stats["invalidations"] += invalidated
+                    logger.info(
+                        "storage.state.cache_invalidated scope=%s key=%s entries=0",
+                        scope, k)
+                    return invalidated
                 if k is None:
-                    invalidated = len(self._state_cache)
-                    self._state_cache.clear()
+                    keys = list(self._state_cache_redis.scan_iter(
+                        match="moon-sighting-monitor:state:*"))
+                    invalidated = 0
+                    for offset in range(0, len(keys), 500):
+                        invalidated += self._state_cache_redis.delete(
+                            *keys[offset:offset + 500])
                     scope = "all"
                 else:
-                    invalidated = int(k in self._state_cache)
-                    self._state_cache.pop(k, None)
+                    invalidated = self._delete_cached_state(k)
                     scope = "key"
                 self._state_cache_stats["invalidations"] += invalidated
             logger.info("storage.state.cache_invalidated scope=%s key=%s entries=%d", scope, k, invalidated)

@@ -54,6 +54,8 @@ def load_simple_env(path: Path) -> None:
 def validate_config(args):
     if not os.getenv("DATABASE_URL", "").strip():
         raise RuntimeError("DATABASE_URL is required for PostgreSQL")
+    if not os.getenv("REDIS_URL", "").strip():
+        raise RuntimeError("REDIS_URL is required for Redis state caching")
     if not args.once and not args.set_anchor and not os.getenv("TELEGRAM_BOT_TOKEN"):
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
 

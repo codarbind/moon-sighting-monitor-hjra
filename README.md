@@ -4,7 +4,7 @@ An always-running Python service that checks the configured official FxTwitter R
 
 ## Setup
 
-1. Copy `.env.example` to `.env`. Set `DATABASE_URL` to a PostgreSQL connection URL. Create a bot with Telegram's **@BotFather** and set `TELEGRAM_BOT_TOKEN`. Set `TELEGRAM_ADMIN_IDS` to your numeric Telegram user ID (comma-separated for more admins).
+1. Copy `.env.example` to `.env`. Set `DATABASE_URL` to a PostgreSQL connection URL and `REDIS_URL` to your Redis connection URL. Create a bot with Telegram's **@BotFather** and set `TELEGRAM_BOT_TOKEN`. Set `TELEGRAM_ADMIN_IDS` to your numeric Telegram user ID (comma-separated for more admins).
 2. Optionally add OpenRouter credentials. Automatic broadcasting deliberately requires OpenRouter verification; without it, candidates are stored but never treated as official declarations.
 3. Set a trusted local Hijri anchor: the Gregorian date corresponding to Hijri day 1, taken from an authoritative Nigerian declaration or calendar:
 
@@ -192,6 +192,13 @@ connection URL from your PostgreSQL provider and keep it secret. Tests use a
 separate disposable PostgreSQL database through `TEST_DATABASE_URL`; its name
 must include `test`, because each test clears its application tables.
 
+### Redis
+
+Set `REDIS_URL` to the complete connection URL from your Redis provider and keep it
+secret. Redis is used for the shared `state` read cache; PostgreSQL remains the
+source of truth. If Redis is temporarily unavailable, state reads fall back to
+PostgreSQL and log the cache failure.
+
 ### Telegram webhooks
 
 Set the public HTTPS Telegram URL and secret, then run:
@@ -215,18 +222,19 @@ Scheduled jobs use database leases and delivery keys to prevent duplicate Telegr
 
 ### State-read cache
 
-Each process keeps an on-demand in-memory cache for `state` values. Calendar anchors,
-calendar metadata, and dashboard timestamps remain cached until this process writes or
-explicitly invalidates them. Coordination keys (`monitoring`, `telegram_offset`, pending
-actions, and `declaration_rss:*`) use the bounded
-`STATE_CACHE_VOLATILE_TTL_SECONDS` refresh interval (default: 5 seconds). Code that requires
-the latest committed value can call `get_state(key, fresh=True)`; the Telegram offset and
-scheduler monitoring flag do so. No state is loaded at startup solely to populate this cache.
+The application uses Redis as an on-demand shared cache for `state` values. Entries expire
+after `STATE_CACHE_TTL_SECONDS` (default: 300 seconds); application writes update Redis
+immediately. Coordination keys (`monitoring`, `telegram_offset`, pending actions, and
+`declaration_rss:*`) use the shorter `STATE_CACHE_VOLATILE_TTL_SECONDS` (default: 5 seconds).
+Code that requires the latest committed value can call `get_state(key, fresh=True)`; the
+Telegram offset and scheduler monitoring flag do so. No state is loaded at startup solely
+to populate this cache.
 
-State caching remains process-local. Scheduler coordination is durable through the job-lease and
-delivery tables; configuration changes are observed by the next one-shot process/job.
-`db.state_cache_stats()` and `db.log_state_cache_stats()` expose local lookup, hit, miss,
-query, invalidation, and fresh-read counters.
+Scheduler coordination is durable through the job-lease and delivery tables. Direct changes
+to PostgreSQL state are visible after the cache expires or when explicitly invalidated.
+`db.state_cache_stats()` and
+`db.log_state_cache_stats()` expose per-process lookup, hit, miss, query, invalidation, and
+fresh-read counters.
 
 ## Important limits
 
