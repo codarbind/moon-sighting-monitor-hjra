@@ -46,7 +46,7 @@ reminders:
 
       Before the fard, 4 rak'ahs Sunnah mu'akkadah are emphasized; 2 rak'ahs after are Sunnah mu'akkadah. Extra prayer is optional nawafil. May Allah grant us presence of heart in our salah.
     schedules:
-      - time: "17:45"
+      - time: "18:00"
         timezones: [Africa/Lagos]
 
   - id: asr
