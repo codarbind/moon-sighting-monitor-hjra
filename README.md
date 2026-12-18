@@ -31,6 +31,14 @@ to reverse it. `/start` includes the current Gregorian date and, when the
 confirmed calendar is valid, the corresponding Hijri date in that user's
 timezone; the Hijri date follows the existing Maghrib transition.
 
+On a new user's first `/start`, the bot explains why the time zone matters and
+asks whether they are in Nigeria. Users can choose Yes, No, or Skip. A Yes
+answer asks for their city and uses `Africa/Lagos`; a No answer asks for their
+city and country, then provides a Google search for the IANA time zone. Users
+should enter the exact identifier shown in Google's response so reminders arrive
+at the right local time. Skip keeps the current time zone. Users can also set it
+later with `/timezone`.
+
 ### Worship reminders
 
 Recurring reminder times are evaluated in each recipient's saved IANA timezone,
@@ -76,8 +84,10 @@ The default Lagos times are Subh 05:40, Zuhr 13:00, Asr 15:40, Maghrib 18:30,
 Isha 19:40, Duha 09:00 and 11:00, Tabaraka 21:10, Tahajjud preparation 21:30,
 and Baqarah 20:15 every three days. Sunnah fasting reminders run at 19:00 on
 Sunday and Wednesday; Surah Al-Kahf reminders run at 19:30 Thursday and 17:20
-Friday. These times are examples for the configured timezone, not calculated
-prayer times.
+Friday. Mosque attendance reminders run each Friday at 12:30 and 15:00
+Africa/Lagos: the first asks users to arrive before the imam starts the sermon;
+the second records whether they entered before the imam came in. These times are
+examples for the configured timezone, not calculated prayer times.
 
 The new-Islamic-day reminder is managed in the same YAML file and uses the
 recipient's configured timezone. The separate daily Hijri date broadcast also
@@ -107,6 +117,8 @@ occurrences show the recorded reason when available. “Sent” means Telegram
 accepted the message; the Bot API does not provide recipient delivery/read
 receipts. Keep the dashboard
 behind HTTPS and do not reuse the Telegram webhook secret.
+The dashboard also lists time zones with users but without schedules for one or
+more configured reminders, so administrators can add the missing schedules.
 
 Bot messages use Telegram HTML parse mode. Plain text is escaped before sending,
 and heading lines are bolded to keep dynamic content safe and readable.
@@ -134,6 +146,10 @@ sudo systemctl status moon-monitor
 ```
 
 Use `journalctl -u moon-monitor -f` for logs and restart with `sudo systemctl restart moon-monitor`. The web service exposes `/health` and `/telegram/webhook`. Set `RUN_SCHEDULER_IN_WEB=true` to run scheduled jobs in-process; otherwise, configure the external jobs below.
+
+The authenticated reminders dashboard shows whether `RUN_SCHEDULER_IN_WEB` is set,
+its value, and whether the in-process web scheduler thread is running. It cannot track
+external cron processes, which start and exit for each job.
 
 ### Scheduled jobs
 

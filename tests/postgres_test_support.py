@@ -45,7 +45,8 @@ def new_test_database():
             TRUNCATE TABLE
                 scheduler_locks, workflow_events, month_end_decisions,
                 calendar_initializations, calendar_audit, activity,
-                processed_updates, worship_reminder_completions, deliveries,
+                processed_updates, mosque_attendance,
+                worship_reminder_completions, deliveries,
                 declarations, posts, users, state
             RESTART IDENTITY CASCADE
         """)

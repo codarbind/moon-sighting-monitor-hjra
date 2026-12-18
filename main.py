@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from scheduler import JOB_NAMES, run_all, run_background_scheduler, run_job
@@ -17,6 +18,14 @@ from web import ApplicationServer, make_handler
 BASE_DIR = Path(__file__).resolve().parent
 _startup_precompute_lock = threading.Lock()
 _startup_precomputed = False
+
+
+def log_server_clock():
+    utc_now = datetime.now(timezone.utc)
+    local_now = utc_now.astimezone()
+    logging.getLogger(__name__).info(
+        "Server clock timezone=%s local_time=%s utc_time=%s",
+        local_now.strftime("%Z %z"), local_now.isoformat(), utc_now.isoformat())
 
 
 def precompute_notifications_on_startup(service):
@@ -78,6 +87,7 @@ def main() -> int:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    log_server_clock()
     validate_config(args)
     # Cron jobs assume migrations were applied by the web deployment.  This
     # avoids repeating PostgreSQL CREATE/ALTER/INDEX work every minute.
@@ -155,12 +165,30 @@ def main() -> int:
             webhook_url, webhook_secret,
             int(os.getenv("TELEGRAM_WEBHOOK_MAX_CONNECTIONS", "40")))
 
+    scheduler_thread = None
+
+    def dashboard_runtime_status():
+        scheduler_setting = os.getenv("RUN_SCHEDULER_IN_WEB")
+        runner_running = (
+            scheduler_thread is not None and scheduler_thread.is_alive())
+        return {
+            "run_scheduler_in_web": {
+                "is_set": scheduler_setting is not None,
+                "value": scheduler_setting,
+            },
+            "runner": {
+                "name": "In-process web scheduler",
+                "running": runner_running,
+            },
+        }
+
     port = int(os.getenv("PORT", "10000"))
     server = ApplicationServer(
         ("0.0.0.0", port),
         make_handler(
             service, webhook_path, webhook_secret,
-            os.getenv("ADMIN_DASHBOARD_TOKEN", "").strip()))
+            os.getenv("ADMIN_DASHBOARD_TOKEN", "").strip(),
+            dashboard_runtime_status))
 
     def shutdown(signum, frame):
         stop_event.set()
@@ -169,13 +197,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     scheduler_setting = os.getenv("RUN_SCHEDULER_IN_WEB")
+    logging.debug("RUN_SCHEDULER_IN_WEB=%s", scheduler_setting)
     if scheduler_setting is None:
         run_scheduler_in_web = os.getenv("APP_ENV", "development").lower() != "production"
+        logging.debug("APP_ENV=%s => run_scheduler_in_web=%s", os.getenv("APP_ENV"), run_scheduler_in_web)
     else:
         run_scheduler_in_web = scheduler_setting.strip().lower() in {
             "1", "true", "yes", "on",
         }
-    scheduler_thread = None
     if run_scheduler_in_web:
         scheduler_thread = threading.Thread(
             target=run_background_scheduler, args=(service, stop_event),

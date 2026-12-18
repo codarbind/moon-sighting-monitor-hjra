@@ -7,6 +7,7 @@ import threading
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import parse_qs, urlsplit
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
@@ -207,6 +208,7 @@ class Tests(unittest.TestCase):
   service=MonitorService(db=self.db)
   service.calendar.set_anchor("Shaban","2026-12-06")
   self.db.upsert_user(10,20)
+  self.db.set_user(10,"location_onboarding_complete",1)
   self.db.set_user(10,"timezone","Africa/Lagos")
   timezone=ZoneInfo("Africa/Lagos")
   with patch("service.datetime") as mocked_datetime:
@@ -217,6 +219,47 @@ class Tests(unittest.TestCase):
   self.assertIn("Sunday, 06 December 2026 (1 Shaban 1447 AH)",before)
   self.assertIn("Monday, 07 December 2026 (2 Shaban 1447 AH)",after)
   self.assertIn("Welcome to the Hijri Calendar & Moon-Sighting Reminder Bot.",after)
+ def test_timezone_onboarding_guides_non_nigerian_users_to_google_iana_zone(self):
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(55,55)
+  prompt=service.command(55,"/start",False)
+  self.assertIn("time zone helps us send reminders",prompt)
+  self.assertEqual(
+   [button["text"] for button in service._reply_markup(55,"/start")["inline_keyboard"][0]],
+   ["Yes","No","Skip"])
+  self.assertIn("Which city are you in?",service.command(
+   55,"onboard:nigeria:no",False))
+  self.assertIn("Which country is Nairobi in?",service.command(
+   55,"Nairobi",False))
+  search_prompt=service.command(55,"Kenya",False)
+  self.assertIn("right local time",search_prompt)
+  google_button=service._reply_markup(55,"Kenya")["inline_keyboard"][0][0]
+  query=parse_qs(urlsplit(google_button["url"]).query)["q"][0]
+  self.assertEqual(
+   query,
+   "what is the IANA timezone for Nairobi, Kenya, just the timezone identifier")
+  self.assertIn("could not recognize",service.command(55,"Not/AZone",False))
+  self.assertIn("Saved your location",service.command(
+   55,"Africa/Nairobi",False))
+  user=self.db.user(55)
+  self.assertEqual(user["city"],"Nairobi")
+  self.assertEqual(user["country"],"Kenya")
+  self.assertEqual(user["timezone"],"Africa/Nairobi")
+  self.assertEqual(user["location_onboarding_complete"],1)
+ def test_nigerian_onboarding_uses_lagos_time_and_skip_keeps_existing_zone(self):
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(56,56)
+  service.command(56,"/start",False)
+  service.command(56,"onboard:nigeria:yes",False)
+  self.assertIn("Saved your location",service.command(56,"Abuja",False))
+  self.assertEqual(self.db.user(56)["timezone"],"Africa/Lagos")
+  self.assertEqual(self.db.user(56)["city"],"Abuja")
+  self.db.upsert_user(57,57)
+  self.db.set_user(57,"timezone","Europe/London")
+  service.command(57,"/start",False)
+  self.assertIn("keep your current time zone (Europe/London)",service.command(
+   57,"onboard:nigeria:skip",False))
+  self.assertEqual(self.db.user(57)["timezone"],"Europe/London")
  def test_admin_calendar_confirmation(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
   os.environ["TELEGRAM_ADMIN_IDS"]="20"
@@ -576,6 +619,48 @@ class Tests(unittest.TestCase):
    self.assertEqual("Zuhr",json.loads(failed_delivery["payload"])["text"])
    statuses={row["status"] for row in report["history"]}
    self.assertTrue({"sent","failed","skipped"}.issubset(statuses))
+ def test_dashboard_reports_user_timezones_without_reminder_schedules(self):
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"timezone","Europe/London")
+  report=service.daily_notification_report(
+   datetime(2026,12,7,3,0,tzinfo=ZoneInfo("UTC")))
+  london=next(item for item in report["missing_reminder_schedules"]
+   if item["timezone"]=="Europe/London")
+  self.assertEqual(london["users"],1)
+  self.assertIn("Mark Attendance",london["reminders"])
+ def test_lagos_mosque_reminders_and_attendance_answer_are_persisted(self):
+  service=MonitorService(db=self.db)
+  self.db.upsert_user(10,20)
+  self.db.set_user(10,"timezone","Africa/Lagos")
+  now=datetime(2026,12,18,8,0,tzinfo=ZoneInfo("UTC"))
+  service.reconcile_notification_schedule(now)
+  rows=self.db.conn.execute(
+   "SELECT event_key,scheduled_at,payload FROM deliveries "
+   "WHERE chat_id=? AND event_key LIKE 'mosque_%:2026-12-18:%'",
+   (10,)).fetchall()
+  early=next(row for row in rows if row["event_key"].startswith("mosque_early:"))
+  question=next(row for row in rows if row["event_key"].startswith("mosque_attendance:"))
+  self.assertEqual(early["scheduled_at"],"2026-12-18T11:30:00+00:00")
+  self.assertIn("Mark Attendance",json.loads(early["payload"])["text"])
+  with patch.object(service.telegram,"send",return_value={"ok":True}) as send:
+   self.assertTrue(service._send_once(
+    "worship_reminder","mosque_early:2026-12-19:Africa/Lagos:1230",
+    10,"Mark Attendance",recipient="Test"))
+   self.assertEqual(send.call_args.args,(10,"Mark Attendance"))
+  self.assertEqual(question["scheduled_at"],"2026-12-18T14:00:00+00:00")
+  buttons=json.loads(question["payload"])["reply_markup"]["inline_keyboard"][0]
+  self.assertEqual([button["text"] for button in buttons],["Yes","No"])
+  self.db.update_delivery_status(
+   "worship_reminder",question["event_key"],10,"sent")
+  self.assertIn("answer has been saved",service._record_mosque_attendance(
+   10,20,"attendance:yes:2026-12-18"))
+  self.assertIn("already been saved",service._record_mosque_attendance(
+   10,20,"attendance:no:2026-12-18"))
+  saved=self.db.conn.execute(
+   "SELECT attended_before_imam FROM mosque_attendance "
+   "WHERE user_id=? AND local_date=?",(20,"2026-12-18")).fetchone()
+  self.assertEqual(saved["attended_before_imam"],1)
 
  def test_daily_notification_dashboard_marks_removed_schedules_skipped(self):
   with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos"}):
@@ -726,6 +811,8 @@ class Tests(unittest.TestCase):
   versions={row["version"] for row in self.db.conn.execute(
    "SELECT version FROM schema_migrations")}
   self.assertIn(7,versions)
+  self.assertIn(8,versions)
+  self.assertIn(9,versions)
 
  def test_disabled_khaf_reminder_is_skipped_then_resumes_without_duplicates(self):
   os.environ["TELEGRAM_BOT_TOKEN"]="test"
@@ -791,7 +878,12 @@ class Tests(unittest.TestCase):
   with patch.dict(os.environ,{"TIMEZONE":"Africa/Lagos"}):
    service=MonitorService(db=self.db)
    server=ApplicationServer(
-    ("127.0.0.1",0),make_handler(service,"/webhook",None,"dashboard-secret"))
+    ("127.0.0.1",0),make_handler(
+     service,"/webhook",None,"dashboard-secret",
+     lambda: {
+      "run_scheduler_in_web":{"is_set":True,"value":"true"},
+      "runner":{"name":"In-process web scheduler","running":True},
+     }))
    thread=threading.Thread(target=server.serve_forever,daemon=True)
    thread.start()
    base=f"http://127.0.0.1:{server.server_address[1]}"
@@ -809,6 +901,9 @@ class Tests(unittest.TestCase):
      self.assertIn(b"Details / latest error",dashboard)
      self.assertIn(b"Next retry",dashboard)
      self.assertIn(b"Stored payload (JSON)",dashboard)
+     self.assertIn(b"Scheduler runtime",dashboard)
+     self.assertIn(b"In-process web runner",dashboard)
+     self.assertIn(b"Missing reminder schedules",dashboard)
     request=urllib.request.Request(
      f"{base}/admin/api/reminders/today",
      headers={"Authorization":f"Basic {credentials}"})
@@ -816,6 +911,13 @@ class Tests(unittest.TestCase):
      report=json.loads(response.read())
      self.assertIn("statistics",report)
      self.assertIn("upcoming",report)
+     self.assertIn("missing_reminder_schedules",report)
+     self.assertEqual(
+      report["runtime"]["run_scheduler_in_web"],
+      {"is_set":True,"value":"true"})
+     self.assertEqual(
+      report["runtime"]["runner"],
+      {"name":"In-process web scheduler","running":True})
    finally:
     server.shutdown()
     thread.join(timeout=2)

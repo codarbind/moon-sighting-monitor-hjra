@@ -8,6 +8,15 @@ from storage import create_database
 
 
 class DatabaseConfigTests(unittest.TestCase):
+    def test_server_clock_log_includes_timezone_and_local_and_utc_times(self):
+        with self.assertLogs("main", level="INFO") as logs:
+            main.log_server_clock()
+
+        message = logs.output[0]
+        self.assertIn("Server clock timezone=", message)
+        self.assertIn("local_time=", message)
+        self.assertIn("utc_time=", message)
+
     def test_database_factory_always_uses_postgres(self):
         database_url = "postgresql://user:password@localhost/moon_monitor_test"
         with patch.dict(os.environ, {"DATABASE_URL": database_url}), \

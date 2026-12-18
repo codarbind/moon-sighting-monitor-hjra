@@ -6,9 +6,25 @@ import binascii
 import hmac
 import json
 import logging
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = logging.getLogger(__name__)
+
+
+def _default_runtime_status():
+    setting = os.getenv("RUN_SCHEDULER_IN_WEB")
+    return {
+        "run_scheduler_in_web": {
+            "is_set": setting is not None,
+            "value": setting,
+        },
+        "runner": {
+            "name": "In-process web scheduler",
+            "running": False,
+        },
+    }
+
 
 ADMIN_DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
@@ -27,6 +43,9 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
       padding: 1rem; }
     .card strong { display: block; font-size: 1.6rem; }
     section { margin: 1rem 0; overflow-x: auto; }
+    .runtime-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(220px,1fr));
+      gap: .75rem; }
+    .runtime-item strong { display: block; overflow-wrap: anywhere; }
     table { border-collapse: collapse; min-width: 1040px; width: 100%; }
     th, td { border-bottom: 1px solid #e8ede9; padding: .65rem; text-align: left; }
     th { color: #45554b; font-size: .85rem; }
@@ -51,6 +70,30 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
   <div id="loading" class="state" role="status">Loading today's notifications…</div>
   <div id="error" class="state error" role="alert" hidden></div>
   <main id="dashboard" hidden>
+    <section>
+      <h2>Scheduler runtime</h2>
+      <div class="runtime-grid">
+        <div class="runtime-item">
+          <span class="muted">RUN_SCHEDULER_IN_WEB</span>
+          <strong id="scheduler-setting">—</strong>
+        </div>
+        <div class="runtime-item">
+          <span class="muted">In-process web runner</span>
+          <strong id="scheduler-runner">—</strong>
+        </div>
+      </div>
+      <p class="muted">External cron jobs run as short-lived processes and are not tracked here.</p>
+    </section>
+    <section>
+      <h2>Missing reminder schedules</h2>
+      <div id="coverage-empty" class="state muted" hidden>
+        Every user time zone has schedules configured.
+      </div>
+      <table id="coverage-table" hidden>
+        <thead><tr><th>Time zone</th><th>Users</th><th>Reminders without a schedule</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
     <div id="statistics" class="cards"></div>
     <section>
       <h2>Upcoming</h2>
@@ -135,6 +178,21 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
         ]);
       });
     }
+    function fillCoverage(rows) {
+      const table = document.getElementById("coverage-table");
+      const body = table.tBodies[0];
+      body.replaceChildren();
+      const empty = document.getElementById("coverage-empty");
+      empty.hidden = rows.length !== 0;
+      table.hidden = rows.length === 0;
+      rows.forEach(item => {
+        const row = body.insertRow();
+        [item.timezone, item.users, item.reminders.join(", ")].forEach(value => {
+          const cell = row.insertCell();
+          cell.textContent = String(value);
+        });
+      });
+    }
     async function refresh() {
       document.getElementById("loading").hidden = false;
       document.getElementById("error").hidden = true;
@@ -145,6 +203,14 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
         const report = await response.json();
         document.getElementById("day").textContent =
           report.date + " · " + report.timezone;
+        const setting = report.runtime.run_scheduler_in_web;
+        document.getElementById("scheduler-setting").textContent =
+          setting.is_set
+            ? (setting.value === "" ? "(set; empty string)" : setting.value)
+            : "Not set";
+        const runner = report.runtime.runner;
+        document.getElementById("scheduler-runner").textContent =
+          runner.running ? runner.name + " — running" : "None detected";
         const cards = document.getElementById("statistics");
         cards.replaceChildren();
         labels.forEach(([key, title]) => {
@@ -168,6 +234,7 @@ ADMIN_DASHBOARD_HTML = """<!doctype html>
         cards.appendChild(rate);
         fillRows("upcoming-table", "upcoming-empty", report.upcoming);
         fillRows("history-table", "history-empty", report.history);
+        fillCoverage(report.missing_reminder_schedules);
         document.getElementById("updated").textContent =
           "Updated " + new Date(report.updated_at).toLocaleTimeString();
         document.getElementById("dashboard").hidden = false;
@@ -190,7 +257,9 @@ class ApplicationServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def make_handler(service, webhook_path, webhook_secret, admin_dashboard_token=None):
+def make_handler(
+        service, webhook_path, webhook_secret, admin_dashboard_token=None,
+        runtime_status=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             LOG.info("HTTP %s", fmt % args)
@@ -255,7 +324,11 @@ def make_handler(service, webhook_path, webhook_secret, admin_dashboard_token=No
                     self.send_html(200, ADMIN_DASHBOARD_HTML)
                     return
                 try:
-                    self.send_json(200, service.daily_notification_report())
+                    report = service.daily_notification_report()
+                    report["runtime"] = (
+                        runtime_status() if runtime_status is not None
+                        else _default_runtime_status())
+                    self.send_json(200, report)
                 except Exception:
                     LOG.exception("Unable to load daily notification dashboard")
                     self.send_json(500, {"error": "unable to load today's notifications"})

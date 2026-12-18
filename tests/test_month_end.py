@@ -67,6 +67,25 @@ class MonthEndTests(unittest.TestCase):
 
 
 class WorshipReminderConfigTests(unittest.TestCase):
+    def test_mosque_attendance_reminders_only_run_on_friday(self):
+        friday = datetime(2026, 12, 18).date()
+        saturday = datetime(2026, 12, 19).date()
+        friday_reminders = list(scheduled_reminders(
+            friday, ZoneInfo("Africa/Lagos"), load_reminders()))
+        saturday_reminders = list(scheduled_reminders(
+            saturday, ZoneInfo("Africa/Lagos"), load_reminders()))
+
+        mosque = [item for item in friday_reminders
+                  if item[0] in {"mosque_early", "mosque_attendance"}]
+        self.assertEqual(
+            [("mosque_early", "12:30"), ("mosque_attendance", "15:00")],
+            [(item[0], item[2].strftime("%H:%M")) for item in mosque],
+        )
+        self.assertFalse(any(
+            item[0] in {"mosque_early", "mosque_attendance"}
+            for item in saturday_reminders
+        ))
+
     def test_timezone_groups_schedule_the_same_reminder_at_local_times(self):
         config = (
             "reminders:\n"

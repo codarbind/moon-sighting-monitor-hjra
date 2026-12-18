@@ -323,6 +323,11 @@ class PostgresDatabase(Database):
                     user_id BIGINT NOT NULL, reminder_id TEXT NOT NULL,
                     local_date TEXT NOT NULL, completed_at TEXT NOT NULL,
                     PRIMARY KEY(user_id, reminder_id, local_date));
+                CREATE TABLE IF NOT EXISTS mosque_attendance(
+                    user_id BIGINT NOT NULL, local_date TEXT NOT NULL,
+                    attended_before_imam INTEGER NOT NULL,
+                    answered_at TEXT NOT NULL,
+                    PRIMARY KEY(user_id, local_date));
                 CREATE TABLE IF NOT EXISTS processed_updates(
                     update_id BIGINT PRIMARY KEY, received_at TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS activity(
@@ -420,6 +425,24 @@ class PostgresDatabase(Database):
             self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(5,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(6,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(7,?) ON CONFLICT (version) DO NOTHING", (self.now(),))
+            onboarding_migration = self.conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version=8").fetchone()
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS city TEXT")
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS country TEXT")
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                "location_onboarding_complete INTEGER NOT NULL DEFAULT 0")
+            if onboarding_migration is None:
+                self.conn.execute(
+                    "UPDATE users SET location_onboarding_complete=1")
+                self.conn.execute(
+                    "INSERT INTO schema_migrations(version,applied_at) VALUES(8,?) "
+                    "ON CONFLICT (version) DO NOTHING", (self.now(),))
+            self.conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(9,?) "
+                "ON CONFLICT (version) DO NOTHING", (self.now(),))
             self.conn.execute("SET lock_timeout = '5s'")
 
 

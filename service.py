@@ -7,7 +7,8 @@ import re
 import time
 import uuid
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
-from zoneinfo import ZoneInfo
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from hijri_calendar import (
     HijriCalendar, MAGHRIB_TIME,
@@ -24,6 +25,16 @@ from worship_reminders import (
 
 LAGOS = ZoneInfo("Africa/Lagos")
 LOG = logging.getLogger(__name__)
+MOSQUE_REMINDER_IDS = {"mosque_early", "mosque_attendance"}
+
+
+def get_timezone_search_url(city, country):
+    query = (
+        f"what is the IANA timezone for {city}, {country}, "
+        "just the timezone identifier"
+    )
+    return "https://www.google.com/search?" + urlencode({"q": query})
+
 
 SETTING_LABELS = (
     ("Daily Hijri Date", "daily_hijri"),
@@ -46,6 +57,7 @@ class MonitorService:
         ids = os.getenv("TELEGRAM_ADMIN_IDS", "") or os.getenv("TELEGRAM_ADMIN_ID", "")
         self.admins = {value.strip() for value in ids.split(",") if value.strip()}
         self._schedule_sync_key = None
+        self._timezone_coverage_rows = []
         if recover_calendar:
             self._ensure_calendar_initialization()
 
@@ -60,11 +72,13 @@ class MonitorService:
             ) if user else f"Chat {chat}"
         if kind in {"reminder", "worship_reminder", "islamic_new_day"}:
             rows = list((reply_markup or {}).get("inline_keyboard", []))
-            rows.append([{
-                "text": "Have you read the Qur'an today?",
-                "callback_data": "quran_read",
-            }])
-            reply_markup = {"inline_keyboard": rows}
+            if not (kind == "worship_reminder"
+                    and event.split(":", 1)[0] in MOSQUE_REMINDER_IDS):
+                rows.append([{
+                    "text": "Have you read the Qur'an today?",
+                    "callback_data": "quran_read",
+                }])
+            reply_markup = {"inline_keyboard": rows} if rows else None
         if not self.db.claim_delivery(
                 kind, event, chat, scheduled_at=scheduled_at, recipient=recipient,
                 payload=json.dumps({"text": text, "reply_markup": reply_markup})):
@@ -145,7 +159,12 @@ class MonitorService:
                         add("islamic_new_day", event, user, scheduled, text)
                     else:
                         markup = None
-                        if reminder.confirmable:
+                        if reminder.attendance_prompt:
+                            markup = {"inline_keyboard": [[
+                                {"text": "Yes", "callback_data": f"attendance:yes:{local_date.isoformat()}"},
+                                {"text": "No", "callback_data": f"attendance:no:{local_date.isoformat()}"},
+                            ]]}
+                        elif reminder.confirmable:
                             markup = {"inline_keyboard": [[{"text": "I've done it", "callback_data": f"done:{reminder_id}:{local_date.isoformat()}"}]]}
                         add("worship_reminder",
                             self._reminder_event_key(
@@ -233,8 +252,11 @@ class MonitorService:
                 markup = payload.get("reply_markup")
                 if row["kind"] in {"reminder", "worship_reminder", "islamic_new_day"}:
                     buttons = list((markup or {}).get("inline_keyboard", []))
-                    buttons.append([{"text": "Have you read the Qur'an today?", "callback_data": "quran_read"}])
-                    markup = {"inline_keyboard": buttons}
+                    if not (row["kind"] == "worship_reminder"
+                            and row["event_key"].split(":", 1)[0]
+                            in MOSQUE_REMINDER_IDS):
+                        buttons.append([{"text": "Have you read the Qur'an today?", "callback_data": "quran_read"}])
+                    markup = {"inline_keyboard": buttons} if buttons else None
                 if markup is None:
                     self.telegram.send(row["chat_id"], payload["text"])
                 else:
@@ -294,6 +316,31 @@ class MonitorService:
         return reminder.preference is None or bool(user[reminder.preference])
 
     @staticmethod
+    def _timezone_coverage(users, reminders):
+        timezone_users = {}
+        for user in users:
+            zone = MonitorService._user_timezone(user).key
+            timezone_users[zone] = timezone_users.get(zone, 0) + 1
+        configured = {
+            reminder.id: {
+                zone for schedule in reminder.schedules for zone in schedule.timezones
+            }
+            for reminder in reminders
+        }
+        return [
+            {
+                "timezone": zone,
+                "users": user_count,
+                "reminders": [
+                    reminder.name for reminder in reminders
+                    if zone not in configured[reminder.id]
+                ],
+            }
+            for zone, user_count in sorted(timezone_users.items())
+            if any(zone not in configured[reminder.id] for reminder in reminders)
+        ]
+
+    @staticmethod
     def _reminder_event_key(reminder_id, local_date, timezone_info, scheduled):
         return (
             f"{reminder_id}:{local_date.isoformat()}:{timezone_info.key}:"
@@ -332,6 +379,7 @@ class MonitorService:
 
         users = self.db.all_users()
         reminders = load_reminders()
+        self._timezone_coverage_rows = self._timezone_coverage(users, reminders)
         users_by_chat = {user["chat_id"]: user for user in users}
         grace_seconds = max(
             0, int(os.getenv("WORSHIP_REMINDER_GRACE_SECONDS", "900")))
@@ -405,7 +453,12 @@ class MonitorService:
                             reminder_id, local_date, user_timezone, scheduled_local)
                         kind = "worship_reminder"
                     reply_markup = None
-                    if reminder.confirmable:
+                    if reminder.attendance_prompt:
+                        reply_markup = {"inline_keyboard": [[
+                            {"text": "Yes", "callback_data": f"attendance:yes:{local_date.isoformat()}"},
+                            {"text": "No", "callback_data": f"attendance:no:{local_date.isoformat()}"},
+                        ]]}
+                    elif reminder.confirmable:
                         reply_markup = {"inline_keyboard": [[{
                             "text": "I've done it",
                             "callback_data": f"done:{reminder_id}:{local_date.isoformat()}",
@@ -604,6 +657,7 @@ class MonitorService:
                     sent / attempted if attempted else None
                 ),
             },
+            "missing_reminder_schedules": self._timezone_coverage_rows,
             "upcoming": [
                 delivery for delivery in deliveries
                 if delivery["status"] in {"scheduled", "pending"}
@@ -637,6 +691,19 @@ class MonitorService:
     def _reply_markup(self, chat, source):
         source = (source or "").strip().lower()
         command = source.split(maxsplit=1)[0] if source else ""
+        onboarding = self._get_timezone_onboarding(chat)
+        if onboarding and onboarding["step"] == "country":
+            return {"inline_keyboard": [[
+                {"text": "Yes", "callback_data": "onboard:nigeria:yes"},
+                {"text": "No", "callback_data": "onboard:nigeria:no"},
+                {"text": "Skip", "callback_data": "onboard:nigeria:skip"},
+            ]]}
+        if onboarding and onboarding["step"] == "timezone":
+            return {"inline_keyboard": [[{
+                "text": "Open Google search",
+                "url": get_timezone_search_url(
+                    onboarding["city"], onboarding["country"]),
+            }]]}
         if command in {"/settings", "/status"}:
             return self._settings_keyboard(chat)
 
@@ -705,6 +772,107 @@ class MonitorService:
             "reminders. Use /worship_on for the daily worship reminders.\n\n/help displays all commands.\n\n"
             "/privacy explains stored Telegram information."
         )
+
+    @staticmethod
+    def _timezone_onboarding_key(chat):
+        return f"timezone_onboarding:{chat}"
+
+    def _get_timezone_onboarding(self, chat):
+        raw = self.db.get_state(self._timezone_onboarding_key(chat))
+        if not raw:
+            return None
+        state = json.loads(raw)
+        if not isinstance(state, dict) or state.get("step") not in {
+                "country", "nigeria_city", "other_city", "other_country", "timezone"}:
+            raise ValueError(f"Invalid timezone onboarding state for chat {chat}")
+        return state
+
+    def _set_timezone_onboarding(self, chat, step, **values):
+        self.db.set_state(
+            self._timezone_onboarding_key(chat),
+            json.dumps({"step": step, **values}),
+        )
+
+    def _begin_timezone_onboarding(self, chat):
+        self._set_timezone_onboarding(chat, "country")
+        return (
+            "Your time zone helps us send reminders at the right local time.\n\n"
+            "Are you in Nigeria?"
+        )
+
+    def _finish_timezone_onboarding(self, chat):
+        self.db.set_state(self._timezone_onboarding_key(chat), "")
+        self.db.set_user(chat, "location_onboarding_complete", 1)
+
+    def _handle_timezone_onboarding(self, chat, raw):
+        state = self._get_timezone_onboarding(chat)
+        if not state:
+            return None
+        if raw.lower() == "skip":
+            self._finish_timezone_onboarding(chat)
+            user = self.db.user(chat)
+            zone = user["timezone"] if user else "Africa/Lagos"
+            return (
+                "No problem. We will keep your current time zone "
+                f"({zone}). You can change it later with /timezone."
+            )
+        step = state["step"]
+        if step == "country":
+            choice = raw.split(":", 2)
+            if len(choice) != 3 or choice[:2] != ["onboard", "nigeria"]:
+                return "Please choose Yes, No, or Skip."
+            if choice[2] == "yes":
+                self._set_timezone_onboarding(chat, "nigeria_city")
+                return "Which city in Nigeria are you in?"
+            if choice[2] == "no":
+                self._set_timezone_onboarding(chat, "other_city")
+                return "Which city are you in?"
+            if choice[2] == "skip":
+                return self._handle_timezone_onboarding(chat, "skip")
+            return "Please choose Yes, No, or Skip."
+
+        value = raw.strip()
+        if not value or value.startswith("/"):
+            return None
+        if len(value) > 100:
+            return "Please enter a shorter city or country name."
+        if step == "nigeria_city":
+            self.db.set_user(chat, "city", value)
+            self.db.set_user(chat, "country", "Nigeria")
+            self.db.set_user(chat, "timezone", "Africa/Lagos")
+            self._finish_timezone_onboarding(chat)
+            return (
+                f"Saved your location as {value}, Nigeria. Your time zone is "
+                "Africa/Lagos, so reminders will use Nigeria time."
+            )
+        if step == "other_city":
+            self._set_timezone_onboarding(chat, "other_country", city=value)
+            return f"Which country is {value} in?"
+        if step == "other_country":
+            self._set_timezone_onboarding(
+                chat, "timezone", city=state["city"], country=value)
+            return (
+                f"A correct time zone helps us send reminders at the right local time. "
+                f"Open the Google search for {state['city']}, {value} in your browser. "
+                "Look at Google's response and enter the exact IANA time zone identifier it shows."
+            )
+        if step == "timezone":
+            try:
+                ZoneInfo(value)
+            except (TypeError, ValueError, ZoneInfoNotFoundError):
+                return (
+                    "I could not recognize that time zone. Please enter the exact "
+                    "IANA time zone identifier Google showed, such as Europe/London."
+                )
+            self.db.set_user(chat, "city", state["city"])
+            self.db.set_user(chat, "country", state["country"])
+            self.db.set_user(chat, "timezone", value)
+            self._finish_timezone_onboarding(chat)
+            return (
+                f"Saved your location and time zone: {state['city']}, "
+                f"{state['country']} ({value}). Reminders will use this local time."
+            )
+        return None
 
     def _toggle_preference(self, chat, field, enabled):
         try:
@@ -1459,7 +1627,12 @@ class MonitorService:
                 event = self._reminder_event_key(
                     reminder_id, local_now.date(), user_timezone, scheduled)
                 reply_markup = None
-                if reminder.confirmable:
+                if reminder.attendance_prompt:
+                    reply_markup = {"inline_keyboard": [[
+                        {"text": "Yes", "callback_data": f"attendance:yes:{local_now.date().isoformat()}"},
+                        {"text": "No", "callback_data": f"attendance:no:{local_now.date().isoformat()}"},
+                    ]]}
+                elif reminder.confirmable:
                     reply_markup = {"inline_keyboard": [[{
                         "text": "I've done it",
                         "callback_data": (
@@ -1516,6 +1689,25 @@ class MonitorService:
             return "Your completion has been recorded."
         return "Your completion was already recorded."
 
+    def _record_mosque_attendance(self, chat, user_id, data):
+        parts = data.split(":")
+        if (len(parts) != 3 or parts[0] != "attendance"
+                or parts[1] not in {"yes", "no"}):
+            return "This attendance answer is invalid."
+        try:
+            attendance_date = date.fromisoformat(parts[2]).isoformat()
+        except ValueError:
+            return "This attendance answer is invalid."
+        if not self.db.worship_reminder_was_sent(
+                chat, "mosque_attendance", attendance_date):
+            return "This attendance question is no longer available."
+        saved = self.db.record_mosque_attendance(
+            user_id, attendance_date, parts[1] == "yes")
+        return (
+            "Thank you. Your answer has been saved."
+            if saved else "Your answer for today has already been saved."
+        )
+
     def daily_broadcasts(self):
         return self.daily_broadcasts_at(datetime.now(LAGOS))
 
@@ -1568,6 +1760,16 @@ class MonitorService:
                     response = (
                         self._record_reminder_completion(chat, uid, data)
                         if chat and uid else "This reminder confirmation is invalid."
+                    )
+                    try:
+                        self.telegram.answer_callback_query(callback["id"], response)
+                    except Exception as exc:
+                        self.db.log("ERROR", str(exc))
+                    continue
+                if data.startswith("attendance:"):
+                    response = (
+                        self._record_mosque_attendance(chat, uid, data)
+                        if chat and uid else "This attendance answer is invalid."
                     )
                     try:
                         self.telegram.answer_callback_query(callback["id"], response)
@@ -1648,6 +1850,16 @@ class MonitorService:
                 response = (
                     self._record_reminder_completion(chat, uid, data)
                     if chat and uid else "This reminder confirmation is invalid."
+                )
+                try:
+                    self.telegram.answer_callback_query(callback["id"], response)
+                except Exception as exc:
+                    self.db.log("ERROR", str(exc))
+                return True
+            if data.startswith("attendance:"):
+                response = (
+                    self._record_mosque_attendance(chat, uid, data)
+                    if chat and uid else "This attendance answer is invalid."
                 )
                 try:
                     self.telegram.answer_callback_query(callback["id"], response)
@@ -1768,6 +1980,12 @@ class MonitorService:
 
     def command(self, chat, text, admin):
         raw = (text or "").strip()
+        if raw.startswith("onboard:"):
+            return self._handle_timezone_onboarding(chat, raw)
+        if raw and not raw.startswith("/"):
+            onboarding_response = self._handle_timezone_onboarding(chat, raw)
+            if onboarding_response is not None:
+                return onboarding_response
         if raw.startswith("toggle:"):
             parts = raw.split(":")
             if len(parts) != 3:
@@ -1776,14 +1994,18 @@ class MonitorService:
         cmd = raw.split()[0].split("@")[0].lower()
 
         if cmd == "/start":
+            user = self.db.user(chat)
+            if user and not user["location_onboarding_complete"]:
+                return self._begin_timezone_onboarding(chat)
             return self._welcome_message(chat)
         if cmd == "/privacy":
             return os.getenv(
                 "PRIVACY_NOTICE",
                 "This bot stores your Telegram user ID, available profile details, private chat ID, "
-                "interaction timestamps, notification preferences, and time zone preference. "
+                "interaction timestamps, notification preferences, city, country, and time zone. "
                 "It uses this information to prevent duplicate notifications and provide requested "
-                "calendar reminders. It does not collect phone numbers or email addresses.",
+                "calendar reminders. If you answer a mosque attendance question, it stores your "
+                "answer by date. It does not collect phone numbers or email addresses.",
             )
         if cmd in {"/help"}:
             manual = (
@@ -1920,6 +2142,7 @@ class MonitorService:
             if not self.db.user(chat):
                 self.db.upsert_user(chat, chat)
             self.db.set_user(chat, "timezone", zone)
+            self._finish_timezone_onboarding(chat)
             return (f"Timezone saved: {zone}. Reminder schedules configured for this "
                     "IANA timezone will use its local delivery times.")
         if cmd == "/settings":

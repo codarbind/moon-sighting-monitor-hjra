@@ -291,6 +291,7 @@ class Database:
                  profile.get("last_command"), profile.get("chat_type"), "active",
                  profile.get("timezone", os.getenv("TIMEZONE", "Africa/Lagos")),
                  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
+            self._schedule_revision += 1
 
     def register_telegram_update(self, update):
         callback = update.get("callback_query")
@@ -323,6 +324,7 @@ class Database:
             "privacy_notice_accepted", "worship_reminders", "sunnah_fasting_reminders",
             "prayer_reminders", "duha_tahajjud_reminders",
             "khaf_thursday_reminders", "khaf_friday_reminders", "baqarah_reminders",
+            "city", "country", "location_onboarding_complete",
         }:
             raise ValueError("invalid preference")
         with self.lock, self.conn:
@@ -941,6 +943,18 @@ class Database:
                 WHERE user_id=? AND reminder_id=? AND local_date=?""",
                 (user_id, reminder_id, local_date),
             ).fetchone())
+
+    def record_mosque_attendance(self, user_id, local_date, attended_before_imam):
+        if type(attended_before_imam) is not bool:
+            raise ValueError("attended_before_imam must be a boolean")
+        with self.lock, self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO mosque_attendance
+                (user_id,local_date,attended_before_imam,answered_at)
+                VALUES(?,?,?,?) ON CONFLICT(user_id,local_date) DO NOTHING""",
+                (user_id, local_date, int(attended_before_imam), self.now()),
+            )
+            return cursor.rowcount == 1
 
     def release_delivery(self, kind, event, chat_id):
         self.update_delivery_status(kind, event, chat_id, "failed")

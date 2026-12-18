@@ -6,7 +6,9 @@ reminders:
     message: |
       Subh (Fajr) reminder
 
-      Before the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized; any additional voluntary prayer is optional nawafil. May Allah fill your morning with light and barakah.
+      Before the obligatory Fajr prayer, there are 2 units of strongly recommended Sunnah prayer. You may also offer additional voluntary prayers.
+
+      May Allah fill your morning with light and blessings.
     schedules:
       - time: "05:40"
         timezones: [Africa/Lagos]
@@ -19,7 +21,9 @@ reminders:
     message: |
       Solatul Duha reminder
 
-      A gentle reminder to observe Solatul Duha if you are able. May Allah accept your voluntary worship.
+      A gentle reminder to observe Solatul Duha (the forenoon prayer) if you are able. It is a voluntary prayer and a beautiful way to remember Allah during the day.
+
+      May Allah accept your worship.
     schedules:
       - time: "09:00"
         timezones: [Africa/Lagos]
@@ -32,7 +36,9 @@ reminders:
     message: |
       Solatul Duha reminder
 
-      If you missed the earlier reminder, there is still time for Solatul Duha. May Allah make it easy for you.
+      If you missed the earlier reminder, there may still be time to observe Solatul Duha (the forenoon prayer).
+
+      May Allah make it easy for you and accept your worship.
     schedules:
       - time: "11:00"
         timezones: [Africa/Lagos]
@@ -44,7 +50,11 @@ reminders:
     message: |
       Zuhr reminder
 
-      Before the fard, 4 rak'ahs Sunnah mu'akkadah are emphasized; 2 rak'ahs after are Sunnah mu'akkadah. Extra prayer is optional nawafil. May Allah grant us presence of heart in our salah.
+      Before the obligatory Zuhr prayer, there are 4 units of strongly recommended Sunnah prayer. After the obligatory prayer, there are another 2 units of strongly recommended Sunnah prayer.
+
+      You may also offer additional voluntary prayers.
+
+      May Allah grant us focus and sincerity in our prayers.
     schedules:
       - time: "13:00"
         timezones: [Africa/Lagos]
@@ -56,7 +66,11 @@ reminders:
     message: |
       Asr reminder
 
-      4 rak'ahs before Asr are a recommended, non-emphasized Sunnah; there is no regular Sunnah after it. Any nawafil remain optional. May Allah help us guard our prayers.
+      Before the obligatory Asr prayer, you may offer 4 units of recommended Sunnah prayer. These are encouraged but not as strongly emphasized as some other Sunnah prayers.
+
+      There is no regularly established Sunnah prayer after Asr.
+
+      May Allah help us remain consistent in our prayers.
     schedules:
       - time: "15:40"
         timezones: [Africa/Lagos]
@@ -69,7 +83,9 @@ reminders:
     message: |
       Surah Al-Mulk (Tabaraka) reminder
 
-      Take a few moments tonight to read Surah Al-Mulk. May Allah make the Qur'an a light and protection for you.
+      Take a few moments tonight to read Surah Al-Mulk. Even if you read a little at a time, make room for the Qur'an in your evening.
+
+      May Allah make the Qur'an a light and protection for you. Read it here: https://quran.com/67
     schedules:
       - time: "21:10"
         timezones: [Africa/Lagos]
@@ -81,7 +97,11 @@ reminders:
     message: |
       Tahajjud reminder
 
-      Prepare for Tahajjud tonight with the intention to rise and observe this blessed prayer. May Allah make it easy for you.
+      Consider waking up during the night to observe Tahajjud, the voluntary night prayer. You can pray it after Isha and before Fajr, preferably after sleeping for a while.
+
+      Make your intention tonight and ask Allah to make it easy for you.
+
+      May Allah accept your worship.
     schedules:
       - time: "21:30"
         timezones: [Africa/Lagos]
@@ -93,7 +113,11 @@ reminders:
     message: |
       Maghrib reminder
 
-      After the fard, 2 rak'ahs Sunnah mu'akkadah are emphasized. Brief voluntary prayer before the fard is optional and must not delay it. May Allah accept your salah.
+      After the obligatory Maghrib prayer, there are 2 units of strongly recommended Sunnah prayer.
+
+      You may offer additional voluntary prayers before Maghrib, but do not let them delay the obligatory prayer.
+
+      May Allah accept your salah.
     schedules:
       - time: "18:30"
         timezones: [Africa/Lagos]
@@ -102,7 +126,10 @@ reminders:
     name: New Islamic day
     category: daily_hijri
     preference: daily_hijri
-    message: The new Islamic day has begun after Maghrib.
+    message: |
+      The new Islamic day has begun after Maghrib.
+
+      May Allah make this new day a source of goodness, guidance and blessings for us.
     schedules:
       - time: "18:45"
         timezones: [Africa/Lagos]
@@ -114,7 +141,9 @@ reminders:
     message: |
       Isha reminder
 
-      2 rak'ahs Sunnah mu'akkadah after the fard are emphasized; any further voluntary prayer is optional nawafil. End the day with remembrance, gratitude, and hope in Allah's mercy.
+      After the obligatory Isha prayer, there are 2 units of strongly recommended Sunnah prayer. You may also offer additional voluntary prayers.
+
+      End your day with remembrance of Allah, gratitude and hope in His mercy.
     schedules:
       - time: "19:40"
         timezones: [Africa/Lagos]
@@ -128,7 +157,11 @@ reminders:
     message: |
       Suratul Baqarah reminder
 
-      Set aside time to read Suratul Baqarah today. May Allah fill your home with the Qur'an's blessing. https://quran.com/2
+      Make some time to read Suratul Baqarah today. You can read it in portions if completing the entire chapter at once is difficult.
+
+      May Allah fill your home with the blessings of the Qur'an.
+
+      Read here: https://quran.com/2
     schedules:
       - time: "20:15"
         timezones: [Africa/Lagos]
@@ -140,7 +173,11 @@ reminders:
     message: |
       Sunnah fasting reminder
 
-      Tomorrow is Monday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you.
+      Tomorrow is Monday. Consider observing the voluntary Monday fast if you are able.
+
+      Prepare for your fast by making your intention and having suhoor (the pre-dawn meal) before Fajr.
+
+      May Allah accept your fast.
     schedules:
       - time: "19:00"
         timezones: [Africa/Lagos]
@@ -153,7 +190,11 @@ reminders:
     message: |
       Sunnah fasting reminder
 
-      Tomorrow is Thursday. If you intend to observe the voluntary fast, renew your intention and prepare for suhoor. May Allah accept it from you.
+      Tomorrow is Thursday. Consider observing the voluntary Thursday fast if you are able.
+
+      Prepare for your fast by making your intention and having suhoor (the pre-dawn meal) before Fajr.
+
+      May Allah accept your fast.
     schedules:
       - time: "19:00"
         timezones: [Africa/Lagos]
@@ -164,7 +205,16 @@ reminders:
     category: khaf_thursday
     preference: khaf_thursday_reminders
     confirmable: true
-    message: A gentle reminder to read Surah Al-Kahf (Khaf) in preparation for Friday.
+    message: |
+      Surah Al-Kahf reminder
+
+      Thursday is a good time to begin reading Surah Al-Kahf in preparation for Friday.
+
+      If you cannot finish it at once, you can read it in portions.
+
+      May Allah reward your recitation.
+
+      Read here: https://quran.com/18
     schedules:
       - time: "19:30"
         timezones: [Africa/Lagos]
@@ -175,8 +225,40 @@ reminders:
     category: khaf_friday
     preference: khaf_friday_reminders
     confirmable: true
-    message: A gentle reminder to read Surah Al-Kahf (Khaf) today.
+    message: |
+      Surah Al-Kahf reminder
+
+      Remember to read Surah Al-Kahf today. If you started yesterday, you can continue from where you stopped.
+
+      May Allah bless your Friday and reward your recitation.
+
+      Read here: https://quran.com/18
     schedules:
       - time: "17:20"
+        timezones: [Africa/Lagos]
+        weekdays: [4]
+
+  - id: mosque_early
+    name: Mark Attendance
+    category: attendance
+    preference: prayer_reminders
+    message: |
+      Mark Attendance
+
+      Please go to the mosque early today for Jumat. Try to arrive before the imam starts the sermon.
+    schedules:
+      - time: "12:30"
+        timezones: [Africa/Lagos]
+        weekdays: [4]
+
+  - id: mosque_attendance
+    name: Mosque attendance check-in
+    category: attendance
+    preference: prayer_reminders
+    attendance_prompt: true
+    message: |
+      Did you get into the mosque before the imam came in today?
+    schedules:
+      - time: "15:00"
         timezones: [Africa/Lagos]
         weekdays: [4]

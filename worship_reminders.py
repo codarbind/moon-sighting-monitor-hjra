@@ -44,6 +44,7 @@ class Reminder:
     schedules: Tuple[ReminderSchedule, ...]
     preference: Optional[str]
     confirmable: bool = False
+    attendance_prompt: bool = False
     every_n_days: Optional[int] = None
     interval_anchor: Optional[date] = None
     cutoff_after: Optional[str] = None
@@ -167,6 +168,9 @@ def _parse_config(path: str, content: bytes) -> Tuple[Reminder, ...]:
         confirmable = value.get("confirmable", False)
         if type(confirmable) is not bool:
             raise ValueError(f"{where}.confirmable must be true or false")
+        attendance_prompt = value.get("attendance_prompt", False)
+        if type(attendance_prompt) is not bool:
+            raise ValueError(f"{where}.attendance_prompt must be true or false")
         reminders.append(Reminder(
             id=reminder_id,
             name=name.strip(),
@@ -175,6 +179,7 @@ def _parse_config(path: str, content: bytes) -> Tuple[Reminder, ...]:
             schedules=tuple(schedules),
             preference=preference,
             confirmable=confirmable,
+            attendance_prompt=attendance_prompt,
             every_n_days=interval,
             interval_anchor=anchor,
             cutoff_after=cutoff_after,
