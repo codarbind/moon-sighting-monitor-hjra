@@ -2,6 +2,23 @@
 
 An always-running Python service that checks the configured official FxTwitter RSS feed, verifies likely Nigerian moon-month declarations with optional OpenRouter, and sends opt-in Telegram notifications. PostgreSQL stores users, calendar anchors, posts, declarations, reminder completions, activity, and per-recipient notification delivery state.
 
+## Public website (GitHub Pages)
+
+The static landing page is in [`docs/`](docs/). To publish it:
+
+1. Push this repository to GitHub.
+2. Open the repository's **Settings → Pages**.
+3. Under **Build and deployment**, choose **Deploy from a branch**.
+4. Select the `master` branch and the `/docs` folder, then save.
+5. Wait for the Pages deployment to finish. The site will be available at
+   <https://codarbind.github.io/moon-sighting-monitor-hjra/>.
+
+The landing page links to the Telegram bot at <https://t.me/HJRAbot>. GitHub
+Pages hosts only the static website; the Telegram bot still needs its separate
+application hosting and database/cache services described below. Search engine
+indexing can take time and is not guaranteed. The page includes a sitemap and
+robots file to help crawlers find it.
+
 ## Setup
 
 1. Copy `.env.example` to `.env`. Set `DATABASE_URL` to a PostgreSQL connection URL and `REDIS_URL` to your Redis connection URL. Create a bot with Telegram's **@BotFather** and set `TELEGRAM_BOT_TOKEN`. Set `TELEGRAM_ADMIN_IDS` to your numeric Telegram user ID (comma-separated for more admins).

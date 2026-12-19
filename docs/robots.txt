@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://codarbind.github.io/moon-sighting-monitor-hjra/sitemap.xml

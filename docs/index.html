@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A community-focused Nigerian moon-sighting monitor with verified Hijri calendar updates and personal Telegram reminders.">
+  <meta name="keywords" content="moon sighting Nigeria, Hijri calendar, Islamic calendar, moon sighting bot, Telegram reminders, Nigerian moon sighting">
+  <meta name="theme-color" content="#10261f">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Nigerian Moon-Sighting Monitor">
+  <meta property="og:description" content="Verified moon-sighting updates, Hijri dates, and personal reminders on Telegram.">
+  <meta property="og:url" content="https://codarbind.github.io/moon-sighting-monitor-hjra/">
+  <meta property="og:site_name" content="Nigerian Moon-Sighting Monitor">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Nigerian Moon-Sighting Monitor">
+  <meta name="twitter:description" content="Verified moon-sighting updates, Hijri dates, and personal reminders on Telegram.">
+  <link rel="canonical" href="https://codarbind.github.io/moon-sighting-monitor-hjra/">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2310261f'/%3E%3Cpath d='M40 11a23 23 0 1 0 13 40A25 25 0 0 1 40 11Z' fill='%23e3bb72'/%3E%3C/svg%3E">
+  <title>Nigerian Moon-Sighting Monitor | Hijri Calendar &amp; Telegram Reminders</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172b24;
+      --muted: #64736a;
+      --green: #10261f;
+      --green-soft: #1d3d31;
+      --gold: #e3bb72;
+      --paper: #f7f6f0;
+      --white: #fffefa;
+      --line: #e7e5d9;
+      font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      scroll-behavior: smooth;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      line-height: 1.65;
+    }
+
+    a { color: inherit; }
+
+    .wrap {
+      width: min(1120px, calc(100% - 40px));
+      margin: 0 auto;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 78px;
+      gap: 20px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      color: var(--green);
+      font-size: .94rem;
+      font-weight: 750;
+      text-decoration: none;
+    }
+
+    .brand-mark {
+      display: grid;
+      width: 36px;
+      height: 36px;
+      place-items: center;
+      border-radius: 12px;
+      background: var(--green);
+      color: var(--gold);
+    }
+
+    .brand-mark svg { width: 21px; height: 21px; }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 25px;
+      color: var(--muted);
+      font-size: .9rem;
+    }
+
+    .nav-links a { text-decoration: none; }
+    .nav-links a:hover { color: var(--green); }
+
+    .hero {
+      position: relative;
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: minmax(0, 1.2fr) minmax(260px, .8fr);
+      align-items: center;
+      min-height: 490px;
+      padding: 66px clamp(28px, 7vw, 82px);
+      border-radius: 24px;
+      background:
+        radial-gradient(ellipse at 82% 44%, rgba(52, 92, 72, .62), transparent 40%),
+        linear-gradient(125deg, #10261f, #19382c 70%, #244436);
+      color: var(--white);
+      isolation: isolate;
+    }
+
+    .hero::after {
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      background-image: radial-gradient(rgba(255,255,255,.2) .7px, transparent .7px);
+      background-size: 38px 38px;
+      content: "";
+      opacity: .25;
+      mask-image: linear-gradient(90deg, transparent, #000);
+    }
+
+    .hero-copy { max-width: 610px; }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      margin: 0 0 20px;
+      color: var(--gold);
+      font-size: .78rem;
+      font-weight: 750;
+      letter-spacing: .13em;
+      text-transform: uppercase;
+    }
+
+    .eyebrow::before {
+      width: 24px;
+      height: 1px;
+      background: currentColor;
+      content: "";
+    }
+
+    h1, h2, h3, p { margin-top: 0; }
+
+    h1 {
+      max-width: 650px;
+      margin-bottom: 20px;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: clamp(2.6rem, 6vw, 4.65rem);
+      font-weight: 500;
+      letter-spacing: -.045em;
+      line-height: 1.04;
+    }
+
+    .hero-copy > p:not(.eyebrow) {
+      max-width: 540px;
+      margin-bottom: 29px;
+      color: #d3ded6;
+      font-size: 1.09rem;
+    }
+
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+
+    .button {
+      display: inline-flex;
+      min-height: 48px;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 0 19px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      font-size: .94rem;
+      font-weight: 700;
+      text-decoration: none;
+      transition: transform .18s ease, background .18s ease;
+    }
+
+    .button:hover { transform: translateY(-2px); }
+    .button-primary { background: var(--gold); color: #1f2c23; }
+    .button-primary:hover { background: #f0cd8b; }
+    .button-secondary { border-color: rgba(255,255,255,.32); color: var(--white); }
+    .button-secondary:hover { background: rgba(255,255,255,.1); }
+    .button svg { width: 18px; height: 18px; }
+
+    .moon-art {
+      display: grid;
+      min-height: 280px;
+      place-items: center;
+    }
+
+    .moon-art svg {
+      width: min(100%, 300px);
+      height: auto;
+      overflow: visible;
+      filter: drop-shadow(0 20px 35px rgba(0,0,0,.2));
+    }
+
+    .intro {
+      max-width: 700px;
+      margin: 94px auto 44px;
+      text-align: center;
+    }
+
+    .section-label {
+      margin-bottom: 12px;
+      color: #8b6a2f;
+      font-size: .76rem;
+      font-weight: 750;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+
+    h2 {
+      margin-bottom: 15px;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: clamp(2rem, 4vw, 3rem);
+      font-weight: 500;
+      letter-spacing: -.03em;
+      line-height: 1.15;
+    }
+
+    .intro > p:last-child { color: var(--muted); font-size: 1.04rem; }
+
+    .features {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 17px;
+    }
+
+    .feature {
+      min-height: 245px;
+      padding: 27px;
+      border: 1px solid var(--line);
+      border-radius: 13px;
+      background: var(--white);
+    }
+
+    .feature-icon {
+      display: grid;
+      width: 43px;
+      height: 43px;
+      margin-bottom: 22px;
+      place-items: center;
+      border-radius: 12px;
+      background: #edf1e8;
+      color: var(--green-soft);
+    }
+
+    .feature-icon svg { width: 22px; height: 22px; }
+    .feature h3 { margin-bottom: 9px; font-size: 1.08rem; }
+    .feature p { margin-bottom: 0; color: var(--muted); font-size: .94rem; }
+
+    .trust {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 44px;
+      align-items: center;
+      margin: 96px 0;
+      padding: clamp(28px, 5vw, 54px);
+      border: 1px solid var(--line);
+      border-radius: 17px;
+      background: #efeee5;
+    }
+
+    .trust h2 { font-size: clamp(1.8rem, 3.5vw, 2.45rem); }
+    .trust p { margin-bottom: 0; color: var(--muted); }
+
+    .principles {
+      display: grid;
+      gap: 18px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .principles li {
+      display: grid;
+      grid-template-columns: 25px 1fr;
+      gap: 10px;
+      align-items: start;
+    }
+
+    .check {
+      display: grid;
+      width: 23px;
+      height: 23px;
+      place-items: center;
+      border-radius: 50%;
+      background: #dce6d8;
+      color: #31523d;
+      font-size: .8rem;
+      font-weight: 800;
+    }
+
+    .principles strong { display: block; font-size: .95rem; }
+    .principles span:last-child { color: var(--muted); font-size: .9rem; }
+
+    .cta {
+      padding: 54px 24px;
+      border-radius: 18px;
+      background: var(--green);
+      color: var(--white);
+      text-align: center;
+    }
+
+    .cta h2 { margin-bottom: 12px; }
+    .cta p { margin: 0 auto 24px; color: #c9d6cd; }
+    .cta .actions { justify-content: center; }
+
+    footer {
+      display: flex;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 31px 0;
+      color: var(--muted);
+      font-size: .86rem;
+    }
+
+    footer a { text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 20px; }
+
+    @media (max-width: 760px) {
+      .hero { grid-template-columns: 1fr; min-height: unset; padding: 50px 30px 26px; }
+      .moon-art { min-height: 190px; }
+      .moon-art svg { width: 190px; }
+      .features { grid-template-columns: 1fr; }
+      .feature { min-height: unset; }
+      .trust { grid-template-columns: 1fr; gap: 28px; margin: 68px 0; }
+      .intro { margin-top: 70px; }
+      .nav-links { gap: 14px; font-size: .82rem; }
+    }
+
+    @media (max-width: 480px) {
+      .wrap { width: min(100% - 28px, 1120px); }
+      .topbar { min-height: 67px; }
+      .brand { font-size: .8rem; }
+      .brand-mark { width: 32px; height: 32px; }
+      .nav-links a:first-child { display: none; }
+      .hero { padding: 42px 23px 20px; border-radius: 17px; }
+      h1 { font-size: 2.65rem; }
+      .hero-copy > p:not(.eyebrow) { font-size: 1rem; }
+      footer { flex-direction: column; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        scroll-behavior: auto !important;
+        transition-duration: .01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="wrap topbar">
+    <a class="brand" href="#top" aria-label="Nigerian Moon-Sighting Monitor home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M15.7 2.7a9.2 9.2 0 1 0 5.6 16.3A10 10 0 0 1 15.7 2.7Z" fill="currentColor"/>
+        </svg>
+      </span>
+      Nigerian Moon-Sighting Monitor
+    </a>
+    <nav class="nav-links" aria-label="Main navigation">
+      <a href="#features">What it does</a>
+      <a href="#approach">Our approach</a>
+      <a href="https://github.com/codarbind/moon-sighting-monitor-hjra">Source code</a>
+    </nav>
+  </header>
+
+  <main id="top" class="wrap">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">Hijri dates, grounded in observation</p>
+        <h1 id="hero-title">A clearer view of the Islamic month.</h1>
+        <p>Follow Nigerian moon-sighting announcements, receive Hijri calendar updates, and set helpful reminders — right in Telegram.</p>
+        <div class="actions">
+          <a class="button button-primary" href="https://t.me/HJRAbot">
+            Open the Telegram bot
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 12h14m-6-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+          <a class="button button-secondary" href="https://github.com/codarbind/moon-sighting-monitor-hjra">Explore the project</a>
+        </div>
+      </div>
+      <div class="moon-art" aria-hidden="true">
+        <svg viewBox="0 0 320 320" fill="none">
+          <circle cx="160" cy="160" r="118" stroke="#E3BB72" stroke-opacity=".22"/>
+          <circle cx="160" cy="160" r="92" stroke="#E3BB72" stroke-opacity=".12"/>
+          <path d="M191 62a104 104 0 1 0 63 184A113 113 0 0 1 191 62Z" fill="#E3BB72"/>
+          <circle cx="76" cy="99" r="3" fill="#FFF8E8"/>
+          <circle cx="252" cy="102" r="2" fill="#FFF8E8" fill-opacity=".85"/>
+          <circle cx="73" cy="217" r="2" fill="#FFF8E8" fill-opacity=".7"/>
+          <circle cx="250" cy="231" r="3" fill="#FFF8E8"/>
+          <path d="m99 159 3 8 8 3-8 3-3 8-3-8-8-3 8-3 3-8ZM239 163l2 5 5 2-5 2-2 5-2-5-5-2 5-2 2-5Z" fill="#FFF8E8"/>
+        </svg>
+      </div>
+    </section>
+
+    <section class="intro" id="features" aria-labelledby="features-title">
+      <p class="section-label">A companion for the month ahead</p>
+      <h2 id="features-title">Useful updates, thoughtfully delivered.</h2>
+      <p>One Telegram bot for moon-sighting announcements, date awareness, and reminders you can tailor to your routine.</p>
+    </section>
+
+    <section class="features" aria-label="Bot features">
+      <article class="feature">
+        <div class="feature-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M4 17.5V6.8c0-1 .8-1.8 1.8-1.8h12.4c1 0 1.8.8 1.8 1.8v10.7c0 1-.8 1.8-1.8 1.8H5.8c-1 0-1.8-.8-1.8-1.8Z" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M8 9h8M8 12h5m-5 3h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h3>Moon-sighting announcements</h3>
+        <p>Get notified when a new-month declaration is verified from the configured Nigerian source. Subscribe or unsubscribe whenever you like.</p>
+      </article>
+      <article class="feature">
+        <div class="feature-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <rect x="4" y="5.5" width="16" height="15" rx="2" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M8 3.5v4M16 3.5v4M4 10h16m-11 4h2m3 0h2m-7 3h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h3>Hijri date updates</h3>
+        <p>Check today's Islamic date in the bot and opt in to daily Hijri updates, based on the calendar anchor maintained by the service.</p>
+      </article>
+      <article class="feature">
+        <div class="feature-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M12 7v5l3.5 2M4.6 5.8l1.8 1.8M19.4 5.8l-1.8 1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h3>Personal reminders</h3>
+        <p>Choose White Days fasting and worship reminders. Set your IANA time zone so scheduled messages arrive at your local time.</p>
+      </article>
+    </section>
+
+    <section class="trust" id="approach" aria-labelledby="approach-title">
+      <div>
+        <p class="section-label">Care before certainty</p>
+        <h2 id="approach-title">A calendar should be accountable to its source.</h2>
+        <p>The monitor checks the configured announcement feed and evaluates candidate posts. It does not infer a moon sighting from a date or treat an unverified post as an official declaration.</p>
+      </div>
+      <ul class="principles">
+        <li>
+          <span class="check" aria-hidden="true">✓</span>
+          <span><strong>Verification before broadcast</strong><span>Candidate posts are checked before the bot sends a month announcement.</span></span>
+        </li>
+        <li>
+          <span class="check" aria-hidden="true">✓</span>
+          <span><strong>Calendar changes are auditable</strong><span>A trusted Hijri anchor is required; administrator confirmation supports calendar updates.</span></span>
+        </li>
+        <li>
+          <span class="check" aria-hidden="true">✓</span>
+          <span><strong>Open-source and self-hostable</strong><span>Review how the monitor works or run your own deployment from the project repository.</span></span>
+        </li>
+      </ul>
+    </section>
+
+    <section class="cta" aria-labelledby="cta-title">
+      <p class="section-label">Start on Telegram</p>
+      <h2 id="cta-title">Meet your Hijri calendar companion.</h2>
+      <p>Open the bot to check the date, manage your settings, and choose the updates you want.</p>
+      <div class="actions">
+        <a class="button button-primary" href="https://t.me/HJRAbot">Open @HJRAbot</a>
+        <a class="button button-secondary" href="https://github.com/codarbind/moon-sighting-monitor-hjra">View source on GitHub</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>Nigerian Moon-Sighting Monitor · An independent open-source project</span>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="https://t.me/HJRAbot">Telegram bot</a>
+      <a href="https://github.com/codarbind/moon-sighting-monitor-hjra">GitHub repository</a>
+    </nav>
+  </footer>
+</body>
+</html>
